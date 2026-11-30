@@ -1,0 +1,267 @@
+"""Text runs of a buffer, extracted once so that many needles can be searched cheaply.
+
+Searching hundreds of error strings with one ``bytes.find`` pass each over a
+64 MiB region costs hundreds of full passes. Every error string is printable
+text of at least :data:`RUN_MIN` characters, so it can only occur inside a
+run of at least that many printable characters. :class:`TextIndex` finds
+those runs in one regular-expression pass (plain ASCII and UTF-16LE runs in
+the same pass, UTF-16BE runs in a second pass when asked for), joins each
+kind with NUL separators into a small text and maps positions in that text
+back to buffer offsets. Needles are then searched in the joined text, which
+is usually a few percent of the buffer.
+
+When the data is mostly text, the joined text is almost as large as the
+buffer, and one search per needle would again cost hundreds of full passes.
+A view of at least :data:`WORD_INDEX_MIN` characters is therefore split into
+blocks of about :data:`WORD_BLOCK` characters (cut between words) and
+indexed in one pass: the distinct *words* (runs of letters and digits) of
+the whole view, and for every word of interest (the words of the needles the
+caller will search, given as ``words``) the blocks it occurs in. A needle is
+then only searched where it can occur:
+
+* a word of the needle with a non-word character on both sides must be a
+  word of the text, in the block where the occurrence starts or the next
+  one (an occurrence spans at most two blocks);
+* a word at the end of the needle must start a word of the text, and one
+  at its start must end a word.
+
+These tests never rule out an occurrence, so the results are the same with
+and without the index.
+"""
+
+from __future__ import annotations
+
+import re
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterable
+
+__all__ = ["MAX_WORDS", "RUN_MIN", "WORD_BLOCK", "WORD_INDEX_MIN", "TextIndex", "TextView", "needle_words"]
+
+#: Shortest run that is indexed (the minimum error-string length).
+RUN_MIN = 6
+#: Views of at least this many characters get a word index.
+WORD_INDEX_MIN = 4 << 20
+#: Approximate size of an index block (it must exceed the longest needle).
+WORD_BLOCK = 256 << 10
+#: Distinct words kept at most for the start/end tests; with more (random-looking text) those tests are skipped.
+MAX_WORDS = 1 << 19
+_WORD = frozenset(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_TO_SPACE = bytes(byte if byte in _WORD else 0x20 for byte in range(256))
+_NON_WORD_RE = re.compile(rb"[^0-9A-Za-z]")
+_WORD_RE = re.compile(rb"[0-9A-Za-z]+")
+
+_CLASS = rb"[\t\n\r\x20-\x7e]"
+# One pass for both: a printable byte followed by more printable bytes
+# (ASCII) or by NUL and further (printable, NUL) pairs (UTF-16LE).
+_RUN_RE = re.compile(
+    _CLASS + rb"(?:" + _CLASS + rb"{%d,}|\x00(?:" % (RUN_MIN - 1) + _CLASS + rb"\x00){%d,})" % (RUN_MIN - 1)
+)
+_BE_RE = re.compile(rb"(?:\x00" + _CLASS + rb"){%d,}" % RUN_MIN)
+
+
+def needle_words(needles: Iterable[bytes]) -> frozenset[bytes]:
+    """The words of ``needles`` whose blocks the index tracks: every word with a non-word character on at least one side."""
+    out: set[bytes] = set()
+    for needle in needles:
+        for match in _WORD_RE.finditer(needle):
+            if match.start() > 0 or match.end() < len(needle):
+                out.add(match.group(0))
+    return frozenset(out)
+
+
+class _WordIndex:
+    """Blocks of a view, the blocks of every word of interest and (if not too many) all distinct words."""
+
+    __slots__ = ("starts", "masks", "words", "_prefixes", "_suffixes")
+
+    def __init__(self, text: bytes, interest: frozenset[bytes]) -> None:
+        starts: list[int] = []
+        masks: dict[bytes, int] = {}
+        words: set[bytes] | None = set()
+        start = 0
+        size = len(text)
+        while start < size:
+            # Blocks end on a non-word byte, so no word is cut in two.
+            cut = _NON_WORD_RE.search(text, min(start + WORD_BLOCK, size))
+            end = cut.start() if cut is not None else size
+            block = set(text[start:end].translate(_TO_SPACE).split())
+            bit = 1 << len(starts)
+            starts.append(start)
+            for word in block & interest:
+                masks[word] = masks.get(word, 0) | bit
+            if words is not None:
+                words |= block
+                if len(words) > MAX_WORDS:
+                    words = None
+            start = end + 1 if cut is not None else end
+        self.starts = starts
+        self.masks = masks
+        self.words = words
+        self._prefixes: list[bytes] | None = None
+        self._suffixes: list[bytes] | None = None
+
+    def _extensions(self, word: bytes, at_end: bool) -> int:
+        """How many words of the text start (``at_end``) or end with ``word``, counting at most two."""
+        if at_end:
+            if self._prefixes is None:
+                self._prefixes = sorted(self.words or ())
+            items, key = self._prefixes, word
+        else:
+            if self._suffixes is None:
+                self._suffixes = sorted(item[::-1] for item in self.words or ())
+            items, key = self._suffixes, word[::-1]
+        position = bisect_left(items, key)
+        count = 0
+        while count < 2 and position + count < len(items) and items[position + count].startswith(key):
+            count += 1
+        return count
+
+    def blocks(self, needle: bytes, interest: frozenset[bytes]) -> int:
+        """Bit mask of the blocks an occurrence of ``needle`` may start in."""
+        mask = (1 << len(self.starts)) - 1
+        for match in _WORD_RE.finditer(needle):
+            word = match.group(0)
+            left, right = match.start() > 0, match.end() < len(needle)
+            if not (left or right):
+                continue  # the needle is one word: it may lie inside any longer word
+            exact = left and right
+            if not exact:
+                # A word at the start (end) of the needle may be the tail (head) of a longer word.
+                if self.words is None:
+                    continue
+                count = self._extensions(word, at_end=left)
+                if count == 0:
+                    return 0
+                exact = count == 1 and word in self.words
+            if exact:
+                if word in interest:
+                    found = self.masks.get(word, 0)
+                    # The word lies in the starting block or the next one.
+                    mask &= found | (found >> 1)
+                elif self.words is not None and word not in self.words:
+                    return 0
+            if not mask:
+                return 0
+        return mask
+
+
+class TextView:
+    """Runs of one encoding, joined by NUL; positions map back to buffer offsets.
+
+    ``scale`` is the number of buffer bytes per character (1 or 2);
+    ``words`` are the needle words the word index tracks (see
+    :func:`needle_words`).
+    """
+
+    __slots__ = ("text", "scale", "_t_starts", "_o_starts", "_interest", "_index", "_built")
+
+    def __init__(self, runs: list[tuple[int, bytes]], scale: int, words: frozenset[bytes] = frozenset()) -> None:
+        t_starts = []
+        o_starts = []
+        position = 0
+        for origin, text in runs:
+            t_starts.append(position)
+            o_starts.append(origin)
+            position += len(text) + 1
+        self.text = b"\x00".join(text for _origin, text in runs)
+        self.scale = scale
+        self._t_starts = t_starts
+        self._o_starts = o_starts
+        self._interest = words
+        self._index: _WordIndex | None = None
+        self._built = False
+
+    def __len__(self) -> int:
+        return len(self._t_starts)
+
+    @property
+    def indexed(self) -> bool:
+        """True when the view is large enough to use a word index."""
+        return self._word_index() is not None
+
+    def to_offset(self, position: int) -> int:
+        """Buffer offset of character ``position`` of :attr:`text`."""
+        index = bisect_right(self._t_starts, position) - 1
+        if index < 0:
+            index = 0
+        return self._o_starts[index] + (position - self._t_starts[index]) * self.scale
+
+    def _word_index(self) -> _WordIndex | None:
+        if not self._built:
+            self._built = True
+            if len(self.text) >= WORD_INDEX_MIN:
+                self._index = _WordIndex(self.text, self._interest)
+        return self._index
+
+    def may_contain(self, needle: bytes) -> bool:
+        """False only when ``needle`` certainly does not occur in :attr:`text`."""
+        index = self._word_index()
+        return index is None or index.blocks(needle, self._interest) != 0
+
+    def find_all(self, needle: bytes, cap: int) -> list[int]:
+        """Positions in :attr:`text` of up to ``cap`` occurrences of ``needle``, in order."""
+        found: list[int] = []
+        text = self.text
+        index = self._word_index()
+        if index is None or not needle:
+            ranges = [(0, len(text))]
+        else:
+            mask = index.blocks(needle, self._interest)
+            ranges = []
+            starts = index.starts
+            block = 0
+            while mask:
+                if mask & 1:
+                    low = starts[block]
+                    high = starts[block + 1] if block + 1 < len(starts) else len(text)
+                    # An occurrence that starts in this block may end in the next one.
+                    high = min(len(text), high + len(needle) - 1)
+                    if ranges and low <= ranges[-1][1]:
+                        ranges[-1] = (ranges[-1][0], max(ranges[-1][1], high))
+                    else:
+                        ranges.append((low, high))
+                mask >>= 1
+                block += 1
+        for low, high in ranges:
+            position = text.find(needle, low, high)
+            while position >= 0 and len(found) < cap:
+                found.append(position)
+                position = text.find(needle, position + 1, high)
+            if len(found) >= cap:
+                break
+        return found
+
+
+class TextIndex:
+    """ASCII, UTF-16LE and (optionally) UTF-16BE text runs of ``buffer``.
+
+    ``words`` (see :func:`needle_words`) are passed to every view for its
+    word index.
+    """
+
+    __slots__ = ("ascii", "utf16le", "utf16be")
+
+    def __init__(
+        self, buffer: bytes, *, wide: bool = True, big_endian: bool = False, words: frozenset[bytes] = frozenset()
+    ) -> None:
+        ascii_runs: list[tuple[int, bytes]] = []
+        wide_runs: list[tuple[int, bytes]] = []
+        for match in _RUN_RE.finditer(buffer):
+            start, end = match.span()
+            if buffer[start + 1] == 0:
+                if wide:
+                    wide_runs.append((start, buffer[start:end:2]))
+            else:
+                ascii_runs.append((start, buffer[start:end]))
+        self.ascii = TextView(ascii_runs, 1, words)
+        self.utf16le = TextView(wide_runs, 2, words)
+        be_runs: list[tuple[int, bytes]] = []
+        if big_endian:
+            for match in _BE_RE.finditer(buffer):
+                start, end = match.span()
+                be_runs.append((start, buffer[start + 1 : end : 2]))
+        self.utf16be = TextView(be_runs, 2, words)
+
+    def view(self, encoding: str) -> TextView:
+        """The view of ``encoding`` (``"ascii"``, ``"utf16le"`` or ``"utf16be"``)."""
+        return getattr(self, encoding)

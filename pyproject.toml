@@ -1,0 +1,12 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+# Used by `python -m pytest --cov=lib_fingerprint/core` when pytest-cov is installed (optional).
+[tool.coverage.run]
+source = ["lib_fingerprint/core"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
