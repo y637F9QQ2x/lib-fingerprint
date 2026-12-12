@@ -7,8 +7,15 @@ import json
 import binaryninja as bn
 import pytest
 
-from lib_fingerprint import plugin
-from lib_fingerprint.bn_adapter import METADATA_KEY, SELECTION_METADATA_KEY, TAG_TYPE_NAME, load_report, store_report
+from lib_fingerprint import bn_adapter, plugin
+from lib_fingerprint.bn_adapter import (
+    METADATA_KEY,
+    SELECTION_METADATA_KEY,
+    TAG_TYPE_NAME,
+    TagResult,
+    load_report,
+    store_report,
+)
 from lib_fingerprint.core import config
 from lib_fingerprint.core.models import Hit, LibMatch, Report
 from lib_fingerprint.core.reporter import from_json
@@ -128,7 +135,7 @@ def test_setting_problems_and_custom_signature_failures_reach_the_report(tmp_pat
     bv = view()
     plugin.scan_binary(bv)
     report = load_report(bv)[0]
-    assert any(note.startswith("Setting problem: libfingerprint.minConfidence: 7.0 is outside") for note in report.notes)
+    assert any(note.startswith("Setting problem: lib_fingerprint.minConfidence: 7.0 is outside") for note in report.notes)
     assert any("were NOT loaded" in note for note in report.notes)
     assert any("were NOT loaded" in text for text in messages())
     assert bn.MESSAGE_DETAILS[-1][3] == bn.MessageBoxIcon.ErrorIcon
@@ -433,3 +440,180 @@ def test_menu_checks_do_not_copy_the_stored_report():
     for _ in range(10):  # every menu or command-palette refresh
         assert plugin._report_is_valid(bv)
     assert METADATA_KEY not in bv.queries and SELECTION_METADATA_KEY not in bv.queries
+
+
+# ------------------------------------------------------------------ work off the UI thread
+
+
+def test_stored_report_commands_do_their_work_in_background_tasks(monkeypatch, tmp_path):
+    running: list[str] = []
+    original_run = plugin.ScanTask.run
+
+    def run(self):
+        running.append(self.title)
+        try:
+            original_run(self)
+        finally:
+            running.pop()
+
+    monkeypatch.setattr(plugin.ScanTask, "run", run)
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    for name in ("load_report", "tag_report", "_show_report", "_write"):
+
+        def wrapper(*args, _original=getattr(plugin, name), _name=name, **kwargs):
+            calls.append((_name, tuple(running)))
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(plugin, name, wrapper)
+    bv = view()
+    store_report(bv, tagged_report())
+    shown = plugin.show_last_report(bv)
+    assert shown == load_report(bv)[0] and bv.reports[-1][0] == "Library Fingerprint"
+    result = plugin.tag_last_report(bv)
+    assert isinstance(result, TagResult) and result.added == 1
+    assert messages()[-1] == "Added 1 tag(s) of type 'Library Fingerprint'. Undo removes them in one step."
+    target = tmp_path / "report.json"
+    bn.ANSWERS["save_filename"].append(str(target))
+    assert plugin.export_json(bv) == str(target) and target.is_file()
+    assert sorted({name for name, _titles in calls}) == ["_show_report", "_write", "load_report", "tag_report"]
+    # Every load, render, tag and write happened inside a background task.
+    assert all(titles for _name, titles in calls), calls
+    assert ("tag_report", ("tagging evidence",)) in calls
+    assert plugin._RUNNING == set()
+
+
+def test_tagging_does_not_overlap_a_running_scan():
+    bv = view()
+    store_report(bv, tagged_report())
+    plugin._RUNNING.add(plugin._view_key(bv))
+    assert plugin.tag_last_report(bv) is None and bv.tags == []
+    assert messages()[-1] == "Library Fingerprint is already scanning or tagging this file. Wait for it to finish first."
+    plugin._RUNNING.clear()
+    assert plugin.tag_last_report(bv).added == 1 and plugin._RUNNING == set()
+
+
+def test_stored_report_tasks_cannot_be_cancelled_halfway():
+    created = []
+    original_init = plugin.ScanTask.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        created.append(self)
+
+    bv = view()
+    store_report(bv, tagged_report())
+    try:
+        plugin.ScanTask.__init__ = init
+        plugin.show_last_report(bv)
+        plugin.tag_last_report(bv)
+        plugin.scan_binary(bv)
+    finally:
+        plugin.ScanTask.__init__ = original_init
+    assert [task.can_cancel for task in created] == [False, False, True]
+
+
+def test_tagging_stops_looking_up_tags_at_the_limit():
+    class Counting(bn.FakeBinaryView):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.lookups = 0
+
+        def get_tags_at(self, addr, auto=None):
+            self.lookups += 1
+            return super().get_tags_at(addr, auto)
+
+    bv = Counting(bytes(0x1000), start=0x1000)
+    report = Report(matches=tuple(
+        LibMatch(name, None, 0.5, hits=tuple(Hit("string", 0x1000 + index, 1, "x") for index in range(1500)))
+        for name in ("a", "b")
+    ))
+    result = bn_adapter.tag_report(bv, report, tag_functions=False)
+    assert (result.added, result.skipped, result.duplicates) == (bn_adapter.MAX_TAGS, 3000 - bn_adapter.MAX_TAGS, 0)
+    assert bv.lookups <= bn_adapter.MAX_TAGS
+
+
+# ------------------------------------------------------------------ settings registered twice
+
+
+def test_registering_the_settings_twice_logs_no_false_warning():
+    plugin._register_settings()  # the fixture registered them once already
+    assert not any("was rejected" in text for _level, text in bn.LOG)
+    assert set(bn.Settings.schema) == {spec.key for spec in config.SETTINGS}
+
+
+def test_a_setting_that_is_really_rejected_still_warns(monkeypatch):
+    bn.reset_fake_state()
+    monkeypatch.setattr(plugin.config, "setting_properties", lambda spec: json.dumps({"type": "string"}))
+    plugin._register_settings()
+    rejected = [text for level, text in bn.LOG if level == "warn" and "was rejected by Binary Ninja" in text]
+    assert len(rejected) == len(config.SETTINGS)
+
+
+# ------------------------------------------------------------------ settings saved by earlier releases
+
+
+LEGACY_VALUES = {
+    "libfingerprint.minConfidence": 0.55,
+    "libfingerprint.wideStrings": False,
+    "libfingerprint.customSignatures": "sigs/custom.json",
+    "libfingerprint.disabledSignatures": ["OpenSSL", "category:media"],
+}
+
+
+def test_values_saved_under_the_earlier_keys_carry_over():
+    # A settings file written by an earlier release holds the libfingerprint.* keys.
+    bn.reset_fake_state()
+    bn.Settings.values.update(LEGACY_VALUES)
+    plugin._register_settings()
+    run_config, problems = bn_adapter.read_config()
+    assert problems == []
+    assert run_config.scan.min_confidence == 0.55
+    assert run_config.scan.encodings == ("ascii",)
+    assert run_config.custom_signatures == "sigs/custom.json"
+    assert run_config.disabled == ("OpenSSL", "category:media")
+    # Binary Ninja moves the values to the current keys, so they are saved under those from now on.
+    assert not set(LEGACY_VALUES) & set(bn.Settings.values)
+    assert bn.Settings.values[config.KEY_MIN_CONFIDENCE] == 0.55
+    assert not any("was rejected" in text or "could not carry" in text for _level, text in bn.LOG)
+
+
+def test_earlier_keys_registered_by_an_older_copy_are_copied_once():
+    # An older copy of the plugin in the same session registered the earlier keys as settings of their own.
+    bn.reset_fake_state()
+    settings = bn.Settings()
+    settings.register_group(config.LEGACY_SETTINGS_GROUP, config.SETTINGS_GROUP_TITLE)
+    for spec in config.SETTINGS:
+        released = json.loads(config.setting_properties(spec))
+        del released["aliases"]  # released versions had none
+        assert settings.register_setting(config.legacy_key(spec.key), json.dumps(released))
+    for key, value in LEGACY_VALUES.items():
+        bn.Settings.values[key] = value
+    bn.Settings.values[config.KEY_WIDE_STRINGS] = True  # chosen under the current key: it wins
+    plugin._register_settings()
+    run_config, problems = bn_adapter.read_config()
+    assert problems == []
+    assert run_config.scan.min_confidence == 0.55
+    assert run_config.scan.encodings == ("ascii", "utf16le")
+    assert run_config.disabled == ("OpenSSL", "category:media")
+    carried = [text for level, text in bn.LOG if level == "info" and "carried the value of" in text]
+    assert len(carried) == 3
+    # Running it again copies nothing.
+    assert plugin._carry_over_legacy_settings(bn.Settings()) == 0
+
+
+def test_carrying_over_tolerates_a_failing_host(monkeypatch):
+    def broken(self, key, resource=None, scope=None):
+        raise RuntimeError("host failure")
+
+    monkeypatch.setattr(bn.Settings, "get_double_with_scope", broken)
+    assert plugin._carry_over_legacy_settings(bn.Settings()) == 0
+    failures = [text for level, text in bn.LOG if level == "warn" and "could not carry" in text]
+    assert len(failures) == sum(spec.kind == "number" for spec in config.SETTINGS)
+
+
+def test_nothing_is_carried_over_without_earlier_values():
+    bn.reset_fake_state()
+    plugin._register_settings()
+    assert plugin._carry_over_legacy_settings(bn.Settings()) == 0
+    assert bn.Settings.values == {}
+    assert not any("carried the value of" in text for _level, text in bn.LOG)

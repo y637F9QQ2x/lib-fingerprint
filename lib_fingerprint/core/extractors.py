@@ -17,6 +17,11 @@
   name the library and its version (:func:`find_source_paths`).
 * ESP-IDF applications embed an ``esp_app_desc_t`` with the IDF version
   (:func:`find_esp_app_descs`).
+
+Every search runs window by window (see :mod:`.textindex`), and the loops
+over magic numbers and sentinels examine at most
+:data:`MAX_MAGIC_CANDIDATES` occurrences, so a crafted buffer full of them
+costs bounded work.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from dataclasses import dataclass, field
 from .byteio import ByteReader, encode_uvarint, plain_text
 from .errors import ParseError
 from .models import normalize_version
+from .textindex import find, finditer
 
 __all__ = [
     "ESP_APP_DESC_MAGIC",
@@ -71,6 +77,10 @@ MAX_GO_LINES = 3 * MAX_GO_MODULES
 MAX_GO_LINE = 4096
 MAX_GO_SETTINGS = 256
 MAX_GO_BLOBS = 16
+#: Occurrences of a magic number or sentinel examined at most per buffer.
+MAX_MAGIC_CANDIDATES = 1 << 16
+#: Bytes a path regex may look at past the start of a match (longest match plus look-ahead, with room to spare).
+REGEX_REACH = 1024
 # Sentinels Go wraps the module information in (cmd/go/internal/modload).
 _MODINFO_START = bytes.fromhex("3077af0c9274080241e1c107e6d618e6")
 _MODINFO_END = bytes.fromhex("f932433186182072008242104116d8f2")
@@ -168,6 +178,8 @@ class GoScan:
     pointer_headers: list[tuple[int, GoHeader]] = field(default_factory=list)
     #: Offsets of valid, aligned headers whose blob could not be decoded.
     rejected: list[int] = field(default_factory=list)
+    #: True when a limit stopped the scan (more headers or magic occurrences may follow).
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -393,26 +405,43 @@ def scan_go(data: bytes, base: int = 0, limit: int = MAX_GO_BLOBS) -> GoScan:
     are ignored. Inline blobs are decoded, pointer-format headers are
     returned for :func:`resolve_pointer_buildinfo`, and aligned valid headers
     whose blob is truncated or corrupt are listed in ``rejected``.
+
+    At most ``limit`` inline headers (decoded or rejected) and, separately,
+    ``limit`` pointer-format headers are taken, so pointer-format decoys
+    cannot hide an inline blob; at most :data:`MAX_MAGIC_CANDIDATES`
+    occurrences of the magic are examined. ``truncated`` says whether one of
+    these limits stopped the scan.
     """
     result = GoScan()
-    position = data.find(GO_BUILDINFO_MAGIC)
-    count = 0
-    while position >= 0 and count < limit:
+    inline = pointers = examined = 0
+    position = find(data, GO_BUILDINFO_MAGIC)
+    while position >= 0:
+        if examined >= MAX_MAGIC_CANDIDATES:
+            result.truncated = True
+            break
+        examined += 1
         absolute = base + position
-        try:
-            header = parse_go_header(data, position)
-        except ParseError:
-            header = None
-        if header is not None and absolute % GO_ALIGN == 0:
-            count += 1
-            if header.inline:
-                try:
-                    result.infos.append(_shift(parse_go_buildinfo(data, position), base))
-                except ParseError:
-                    result.rejected.append(absolute)
-            else:
-                result.pointer_headers.append((absolute, header))
-        position = data.find(GO_BUILDINFO_MAGIC, position + 1)
+        if absolute % GO_ALIGN == 0:
+            try:
+                header: GoHeader | None = parse_go_header(data, position)
+            except ParseError:
+                header = None
+            if header is not None and header.inline:
+                if inline >= limit:
+                    result.truncated = True
+                else:
+                    inline += 1
+                    try:
+                        result.infos.append(_shift(parse_go_buildinfo(data, position), base))
+                    except ParseError:
+                        result.rejected.append(absolute)
+            elif header is not None:
+                if pointers >= limit:
+                    result.truncated = True
+                else:
+                    pointers += 1
+                    result.pointer_headers.append((absolute, header))
+        position = find(data, GO_BUILDINFO_MAGIC, position + 1)
     return result
 
 
@@ -425,7 +454,7 @@ def find_go_buildinfo(data: bytes, base: int = 0, limit: int = 16) -> tuple[list
     """
     found: list[GoBuildInfo] = []
     rejected = 0
-    position = data.find(GO_BUILDINFO_MAGIC)
+    position = find(data, GO_BUILDINFO_MAGIC)
     while position >= 0 and len(found) + rejected < limit:
         try:
             info = parse_go_buildinfo(data, position)
@@ -433,7 +462,7 @@ def find_go_buildinfo(data: bytes, base: int = 0, limit: int = 16) -> tuple[list
             rejected += 1
         else:
             found.append(_shift(info, base))
-        position = data.find(GO_BUILDINFO_MAGIC, position + 1)
+        position = find(data, GO_BUILDINFO_MAGIC, position + 1)
     return found, rejected
 
 
@@ -443,13 +472,35 @@ def find_go_modinfo_sentinels(data: bytes, base: int = 0, limit: int = MAX_GO_BL
     This recovers the modules of Go 1.12-1.17 binaries (and of any binary
     whose build information header was damaged) without resolving pointers.
     The returned infos have no toolchain version and ``source="modinfo"``.
+    Every end sentinel is paired with the nearest start sentinel before it,
+    so a stray start sentinel (with no end, or before the real one) does
+    not hide the real module text.
     """
+    return _find_go_modinfo_sentinels(data, base, limit)[0]
+
+
+def _find_go_modinfo_sentinels(
+    data: bytes, base: int = 0, limit: int = MAX_GO_BLOBS
+) -> tuple[list[GoBuildInfo], bool]:
+    """:func:`find_go_modinfo_sentinels` plus whether a limit stopped the search."""
     found: list[GoBuildInfo] = []
-    position = data.find(_MODINFO_START)
-    while position >= 0 and len(found) < limit:
-        end = data.find(_MODINFO_END, position + 16, position + 16 + MAX_GO_STRING + 16)
-        if end < 0:
-            break
+    examined = 0
+    previous_end = 0
+    # No start sentinel begins in [previous_end, checked): the searches of earlier end sentinels ruled them out,
+    # so every byte is searched about once however many end sentinels there are.
+    checked = 0
+    end = find(data, _MODINFO_END, 16)
+    while end >= 0:
+        if len(found) >= limit or examined >= MAX_MAGIC_CANDIDATES:
+            return found, True
+        examined += 1
+        # The nearest start sentinel that ends before this end sentinel and frames at most MAX_GO_STRING bytes.
+        low = max(previous_end, end - MAX_GO_STRING - 16, checked)
+        position = data.rfind(_MODINFO_START, low, end)
+        if position < 0:
+            checked = max(checked, end - 15)
+            end = find(data, _MODINFO_END, end + 1)
+            continue
         raw = data[position : end + 16]
         try:
             main, deps, settings = parse_modinfo(raw)
@@ -469,8 +520,9 @@ def find_go_modinfo_sentinels(data: bytes, base: int = 0, limit: int = MAX_GO_BL
                     source="modinfo",
                 )
             )
-        position = data.find(_MODINFO_START, end + 16)
-    return found
+        previous_end = end + 16
+        end = find(data, _MODINFO_END, previous_end + 16)
+    return found, False
 
 
 def _read_exact(read: Callable[[int, int], object], address: int, size: int, what: str) -> bytes:
@@ -606,10 +658,10 @@ def find_rust_crates(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) 
         (_GIT_RE, "git", b"checkouts"),
         (_VENDOR_RE, "vendored", b"vendor"),
     ):
-        if marker not in data:  # cheap test: these regexes cannot match without their literal part
+        if find(data, marker) < 0:  # cheap test: these regexes cannot match without their literal part
             continue
         matches = 0
-        for match in regex.finditer(data):
+        for match in finditer(regex, data, REGEX_REACH):
             matches += 1
             if matches > limit:
                 truncated = True
@@ -646,9 +698,9 @@ def find_rust_crates(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) 
 def find_rustc_commits(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) -> list[RustCommit]:
     """Commits of the Rust toolchain named by ``/rustc/<40 hex>/library/`` paths."""
     seen: dict[tuple[str], list] = {}
-    if b"rustc" not in data:
+    if find(data, b"rustc") < 0:
         return []
-    for index, match in enumerate(_RUSTC_RE.finditer(data)):
+    for index, match in enumerate(finditer(_RUSTC_RE, data, REGEX_REACH)):
         if index >= limit:
             break
         _record(seen, (match.group(1).decode("ascii"),), match)
@@ -730,7 +782,7 @@ def find_source_paths(
         (_SQLITE_PATH_RE, "sqlite"),
     ):
         matches = 0
-        for match in regex.finditer(data):
+        for match in finditer(regex, data, REGEX_REACH):
             matches += 1
             if matches > limit:
                 truncated = True
@@ -775,10 +827,20 @@ def find_esp_app_descs(data: bytes, base: int = 0, limit: int = MAX_ESP_DESCS) -
     ``project_name[32]``, ``time[16]``, ``date[16]``, ``idf_ver[32]``. Every
     text field must be a NUL-terminated printable string and ``idf_ver`` must
     look like an IDF version, so random occurrences of the magic are ignored.
+    At most :data:`MAX_MAGIC_CANDIDATES` occurrences of the magic are examined.
     """
+    return _find_esp_app_descs(data, base, limit)[0]
+
+
+def _find_esp_app_descs(data: bytes, base: int = 0, limit: int = MAX_ESP_DESCS) -> tuple[list[EspAppDesc], bool]:
+    """:func:`find_esp_app_descs` plus whether a limit stopped the search."""
     found: list[EspAppDesc] = []
-    position = data.find(ESP_APP_DESC_MAGIC)
-    while position >= 0 and len(found) < limit:
+    examined = 0
+    position = find(data, ESP_APP_DESC_MAGIC)
+    while position >= 0:
+        if len(found) >= limit or examined >= MAX_MAGIC_CANDIDATES:
+            return found, True
+        examined += 1
         if position + 144 <= len(data) and (base + position) % 4 == 0:
             fields = []
             cursor = position + 16
@@ -791,5 +853,5 @@ def find_esp_app_descs(data: bytes, base: int = 0, limit: int = MAX_ESP_DESCS) -
                 version = normalize_version(match.group(1).decode("ascii")) if match else None
                 if version is not None and project:
                     found.append(EspAppDesc(base + position, version, raw_idf, project, app_version))
-        position = data.find(ESP_APP_DESC_MAGIC, position + 1)
-    return found
+        position = find(data, ESP_APP_DESC_MAGIC, position + 1)
+    return found, False

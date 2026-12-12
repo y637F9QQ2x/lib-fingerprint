@@ -24,6 +24,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
+from types import MappingProxyType
 
 __all__ = [
     "SQLITE_RELEASES",
@@ -280,8 +281,8 @@ def _series(key: tuple[int, ...]) -> tuple[int, ...]:
 _RELEASE_KEYS: tuple[tuple[str, tuple[int, ...]], ...] = tuple(
     (date, tuple(int(part) for part in version.split("."))) for date, _checkin, version in SQLITE_RELEASES
 )
-_BY_CHECKIN = {(date, checkin): version for date, checkin, version in SQLITE_RELEASES}
-_RELEASED = {key: date for date, key in _RELEASE_KEYS}
+_BY_CHECKIN = MappingProxyType({(date, checkin): version for date, checkin, version in SQLITE_RELEASES})
+_RELEASED = MappingProxyType({key: date for date, key in _RELEASE_KEYS})
 #: Feature releases (patch 0) by date: trunk carries each one's number until it is released.
 _FEATURES = tuple((date, key) for date, key in _RELEASE_KEYS if _sqlite_parts(key)[1] == 0)  # type: ignore[index]
 _FEATURE_DATES = tuple(date for date, _key in _FEATURES)

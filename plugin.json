@@ -8,7 +8,7 @@
     "python3"
   ],
   "description": "Detect statically linked libraries and their versions, with SBOM export",
-  "longdescription": "",
+  "longdescription": "Detects statically linked libraries and their versions in the binary open in Binary Ninja, from the text, tables and names that those libraries compile in, and exports the result as a report or an SBOM.\n\n## Features\n\n- 122 built-in signatures (compression, crypto, network, text and parsing, databases, image, media, UI, system, embedded and language runtimes), such as zlib, OpenSSL, Mbed TLS, libcurl, SQLite, libpng, FFmpeg, Qt, glibc, FreeRTOS and CPython.\n- Evidence from version banners and build identifiers, the values of version functions the binary defines, characteristic messages (ASCII and UTF-16LE), symbol names, build paths (vcpkg, Conan, Nix) and well-known lookup tables, combined into one confidence per library.\n- Go toolchain, build settings and module dependencies from the build information; Rust crates and the toolchain commit from Cargo source paths; the ESP-IDF version of ESP32 firmware.\n- Reports that link every evidence address; export as JSON, Markdown, CycloneDX 1.5 or SPDX 2.3; evidence tags added in one undo step.\n- Custom signatures from a JSON file, and a command-line scanner for files outside Binary Ninja.\n\n## Usage\n\nRun `Plugins > Library Fingerprint > Scan binary` (or `Scan selection` on a selected range). The report opens when the scan finishes. `Show last report`, `Tag evidence from last report`, `Remove evidence tags`, `Export last report` and `Export built-in signatures...` are in the same menu. Scans run in the background and can be cancelled. Settings are under `Settings > Library Fingerprint`.",
   "license": {
     "name": "MIT",
     "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
@@ -24,7 +24,7 @@
     "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
   },
   "dependencies": {},
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "Kazuma Matsumoto",
   "minimumbinaryninjaversion": 10601
 }

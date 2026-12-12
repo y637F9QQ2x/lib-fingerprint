@@ -13,9 +13,9 @@ from lib_fingerprint.core.constants import (
     AES_INV_SBOX,
     AES_SBOX,
     AES_TE0,
-    BZIP2_RAND_NUMS_PREFIX,
     CRC32_MSB_TABLE,
     CRC32_TABLE,
+    CRC64_XZ_TABLE,
     DEFLATE_DIST_CODE,
     DEFLATE_EXTRA_DBITS,
     DEFLATE_EXTRA_LBITS,
@@ -90,6 +90,21 @@ def test_crc32_msb_check_values():
     assert crc32_msb(CHECK_INPUT) == 0xFC891918  # CRC-32/BZIP2 catalogue check
     assert crc32_msb(b"") == 0
     assert crc32_msb(b"\x00") != crc32_msb(b"\x00\x00")  # leading zero bytes still count
+
+
+def test_crc64_xz_check_value_and_table():
+    assert constants.crc64_xz(CHECK_INPUT) == 0x995DC9BBDF1939FA  # CRC-64/XZ catalogue check
+    assert constants.crc64_xz(b"") == 0
+    assert CRC64_XZ_TABLE[128] == 0xC96C5795D7870F42  # a single bit shifted out lands on the polynomial
+    assert len(set(CRC64_XZ_TABLE)) == 256
+
+
+def test_crc64_xz_matches_the_xz_container():
+    lzma = pytest.importorskip("lzma")
+    for data in (b"a", CHECK_INPUT, bytes(range(256)) * 3):
+        stream = lzma.compress(data, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64)
+        # The xz block ends with its CRC-64 check field (8 bytes, little-endian).
+        assert constants.crc64_xz(data).to_bytes(8, "little") in stream
 
 
 def test_crc32_msb_matches_bzip2_block_crc():
@@ -360,11 +375,10 @@ def test_deflate_dist_code_table():
     assert DEFLATE_DIST_CODE[-1] == 15 and DEFLATE_DIST_CODE.count(15) == 64
 
 
-def test_bzip2_rand_nums_prefix():
-    # randtable.c: BZ2_rNums[0..9]; entries are run lengths in 1..999.
-    assert BZIP2_RAND_NUMS_PREFIX[:3] == (619, 720, 127)
-    assert len(BZIP2_RAND_NUMS_PREFIX) == 10
-    assert all(type(n) is int and 0 < n < 1000 for n in BZIP2_RAND_NUMS_PREFIX)
+def test_no_table_is_copied_from_library_sources():
+    # bzip2's randomisation table has no closed form, so it would have to be copied: it is not provided.
+    assert not hasattr(constants, "BZIP2_RAND_NUMS_PREFIX")
+    assert not any("RAND" in name for name in constants.__all__)
 
 
 def test_public_api_is_exported():

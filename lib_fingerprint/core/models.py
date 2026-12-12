@@ -23,6 +23,8 @@ __all__ = [
     "EXTRACTORS",
     "HIT_KINDS",
     "MAX_CONSTANT_LENGTH",
+    "MAX_MATCHES",
+    "MAX_SHOWN_LIST",
     "MAX_STRING_LENGTH",
     "MIN_ANCHOR_LENGTH",
     "MIN_CONSTANT_LENGTH",
@@ -35,7 +37,9 @@ __all__ = [
     "Report",
     "ScanStats",
     "VersionPattern",
+    "clip_text",
     "fill_template",
+    "name_list",
     "normalize_identifier",
     "normalize_version",
 ]
@@ -105,6 +109,10 @@ MAX_NEAR_DISTANCE = 4096
 MAX_PATTERN_LABEL = 40
 MAX_PORTED_BY = 32
 MAX_PORT_NAME = 200
+#: Most matches in one report (a scan reports at most this many; a stored report with more is rejected).
+MAX_MATCHES = 10_000
+#: Names shown at most by :func:`name_list` (the rest are counted).
+MAX_SHOWN_LIST = 16
 
 _VERSION_RE = re.compile(r"[0-9A-Za-z](?:[0-9A-Za-z._+~-]{0,62}[0-9A-Za-z])?")
 _TEMPLATE_TOKEN = re.compile(r"\{([1-9])\}|([0-9A-Za-z._-]+)")
@@ -131,6 +139,22 @@ def _as_tuple(value: object, what: str, error: type[ParseError] = SignatureError
 
 def _real(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def clip_text(text: str, limit: int) -> str:
+    """``text`` shortened to at most ``limit`` characters (marked with ``...``)."""
+    if len(text) <= limit:
+        return text
+    return text[: max(limit - 3, 0)] + "..."
+
+
+def name_list(names: Iterable[str], shown: int = MAX_SHOWN_LIST) -> str:
+    """``names`` joined by commas: at most ``shown`` of them, then ``and N more``."""
+    items = list(names)
+    text = ", ".join(items[:shown])
+    if len(items) > shown:
+        text += f" and {len(items) - shown} more"
+    return text
 
 
 def normalize_version(text: object) -> str | None:

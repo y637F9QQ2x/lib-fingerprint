@@ -4,6 +4,7 @@ hidden-candidate notes, address spaces and evidence locations."""
 
 from __future__ import annotations
 
+import random
 import struct
 
 import pytest
@@ -17,7 +18,8 @@ from lib_fingerprint.core.extractors import (
     format_modinfo,
 )
 from lib_fingerprint.core import extractors
-from lib_fingerprint.core.models import MAX_TEXT_LENGTH, LibSignature, VersionPattern
+from lib_fingerprint.core.models import MAX_TEXT_LENGTH, LibSignature, Report, VersionPattern
+from lib_fingerprint.core.reporter import from_json, to_json
 from lib_fingerprint.core.scanner import (
     GO_PACKAGE_CONFIDENCE,
     P_STRING,
@@ -30,6 +32,7 @@ from lib_fingerprint.core.scanner import (
     scan,
     score,
 )
+from lib_fingerprint.core.signatures import SIGNATURES
 
 AES_HEAD = bytes(range(0x10, 0x30))
 TABLE_B = bytes(range(0x40, 0x60))
@@ -809,7 +812,7 @@ def test_go_purl_rejects_unusable_paths():
 def test_crate_build_metadata_and_git_revision_details():
     data = (
         b"registry/src/index.crates.io-6f17d22bba15001f/wasi-0.11.0+wasi-snapshot-preview1/src/lib.rs\x00"
-        b"/root/.cargo/git/checkouts/tokio-a1b2c3d4e5f60718/7d4a9f2/tokio/src/lib.rs\x00"
+        b"/work/.cargo/git/checkouts/tokio-a1b2c3d4e5f60718/7d4a9f2/tokio/src/lib.rs\x00"
     )
     matches = {m.lib: m for m in scan(data, [])}
     wasi = matches["wasi"]
@@ -897,3 +900,226 @@ def test_identifier_context_is_shown_when_it_adds_something():
     sig = LibSignature(name="x", version_patterns=(VersionPattern(r"id=([0-9a-f]{8})", identifier=True),))
     (match,) = scan(b"\x00build id=deadbeef ok\x00", [sig])
     assert match.evidence == ('identifier "deadbeef" in "build id=deadbeef ok" at 0x7',)
+
+
+# ------------------------------------------------------------------ module paths taken from the binary
+
+
+def test_blank_and_overlong_go_module_paths_never_break_the_results():
+    modinfo = (
+        "path\t \nmod\t \tv1.0.0\t\ndep\t \tv1.0.0\th1:\n"
+        "dep\ta.b/" + "!" * 150 + "\tv1.0.0\th1:\n"
+    )
+    scanner = Scanner(SIGNATURES)
+    scanner.feed(build_go_buildinfo("go1.22.1", modinfo))
+    matches = scanner.results()
+    names = [m.lib for m in matches]
+    assert "(unnamed Go module)" in names
+    assert any(name.startswith("a.b/!!!") for name in names)
+    # Percent-encoding would make the package URL too long for a match: it is left out instead.
+    assert all(m.purl == "" or len(m.purl) <= 392 for m in matches)
+    assert next(m for m in matches if m.lib.startswith("a.b/")).purl == ""
+    report = Report(matches=tuple(matches), stats=scanner.stats)
+    assert from_json(to_json(report)) == report
+
+
+def test_overlong_go_package_path_from_symbols_never_breaks_the_results():
+    scanner = Scanner(SIGNATURES)  # no build information: modules come from function names
+    scanner.add_symbols([(0x1000, ("a.b/" + "!" * 150 + ".F",))])
+    (module,) = scanner.results()
+    assert module.category == "go-module" and module.lib.startswith("a.b/!!!") and module.purl == ""
+    assert scanner.stats.limited == ()
+
+
+def test_long_path_with_a_plus_heavy_version_gets_no_purl_instead_of_an_error():
+    path = "a.b/" + "x!" * 98
+    version = "1" + "+1" * 31
+    assert len(path) == 200 and len(version) == 63
+    (module,) = scan(build_go_buildinfo("go1.22.1", f"dep\t{path}\t{version}\th1:\n"), [])
+    assert module.lib == path and module.version == version and module.purl == ""
+    assert scanner_module._go_purl("a.b/c", version) == "pkg:golang/a.b/c@1" + "%2B1" * 31
+    assert scanner_module._cargo_purl("x" * 400, None) == ""
+
+
+def test_a_module_entry_that_cannot_be_reported_is_skipped_and_noted(monkeypatch):
+    # Defence in depth: whatever a model check rejects costs one entry, never the whole scan.
+    monkeypatch.setattr(scanner_module, "_go_purl", lambda path, version: "x" * 1000)
+    monkeypatch.setattr(scanner_module, "_cargo_purl", lambda name, version: "x" * 1000)
+    note = "2 Go module / Rust crate entries could not be reported (invalid name or identifier)"
+    scanner = Scanner([])
+    scanner.feed(
+        build_go_buildinfo("go1.22.1", format_modinfo("a.io/b", "v1.0.0"))
+        + b"\x00registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.0/src/lib.rs\x00"
+    )
+    assert scanner.results() == []
+    assert note in scanner.stats.limited
+    symbols = Scanner([])
+    symbols.add_symbols([(0x10, ("github.com/a/b.F",)), (0x20, ("_ZN5tokio4main17h0123456789abcdefE",))])
+    assert symbols.results() == []
+    assert note in symbols.stats.limited
+
+
+# ------------------------------------------------------------------ caps that keep a report loadable
+
+
+def crate_paths(count: int) -> bytes:
+    return b"".join(
+        b"registry/src/index.crates.io-6f17d22bba15001f/c%d-1.0.0/src/lib.rs\x00" % number for number in range(count)
+    )
+
+
+def test_distinct_crates_are_capped_and_the_report_still_loads():
+    scanner = Scanner([])
+    scanner.feed(crate_paths(5000))
+    matches = scanner.results()
+    assert len([m for m in matches if m.category == "rust-crate"]) == scanner_module.MAX_CRATES == 4096
+    assert "Rust crate paths: only the first 4096 distinct crates are reported" in scanner.stats.limited
+    report = Report(matches=tuple(matches), stats=scanner.stats)
+    assert from_json(to_json(report)) == report
+
+
+def test_go_modules_are_capped(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_GO_MODULES", 3)
+    modinfo = format_modinfo("a.io/main", "v1.0.0", [(f"a.io/dep{number}", "v1.0.0") for number in range(5)])
+    scanner = Scanner([])
+    scanner.feed(build_go_buildinfo("go1.22.1", modinfo))
+    assert sorted(m.lib for m in scanner.results()) == ["a.io/dep0", "a.io/dep1", "a.io/main"]
+    assert "Go modules: only the first 3 distinct modules are reported" in scanner.stats.limited
+
+
+def test_the_number_of_matches_is_capped(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_MATCHES", 5)
+    scanner = Scanner([])
+    scanner.feed(crate_paths(8))
+    assert len(scanner.results()) == 5
+    assert "matches: only the first 5 of 8 are reported" in scanner.stats.limited
+
+
+def test_reporter_and_models_share_the_match_limit():
+    from lib_fingerprint.core import models, reporter
+
+    assert reporter.MAX_MATCHES == models.MAX_MATCHES == scanner_module.MAX_MATCHES == 10_000
+
+
+# ------------------------------------------------------------------ cancellation and limits of the extractors
+
+
+def test_cancel_between_the_extractors_stops_the_feed(monkeypatch):
+    calls = []
+
+    def cancel():
+        calls.append(1)
+        return True
+
+    data = b"registry/src/x/serde-1.0.0/\x00" * 4
+    # A buffer smaller than the scan window is cheap to finish: the extractors do not ask.
+    small = Scanner([])
+    assert small.feed(data, should_cancel=cancel) is True and calls == []
+    monkeypatch.setattr(scanner_module, "SCAN_WINDOW", 16)
+    scanner = Scanner([])  # no signatures: the first check is the one between the extractors
+    assert scanner.feed(data, should_cancel=cancel) is False
+    assert calls == [1] and scanner.stats.cancelled and scanner.stats.bytes_scanned == 0 and scanner.stats.regions == 0
+    # Only the Go extractor runs: there is nothing between two extractors to check.
+    go_only = Scanner([], ScanOptions(rust_crates=False, source_paths=False))
+    assert go_only.feed(data, should_cancel=cancel) is True and calls == [1]
+
+
+def test_extractor_limits_are_noted(monkeypatch):
+    monkeypatch.setattr(extractors, "MAX_MAGIC_CANDIDATES", 4)
+    sig = LibSignature(name="ESP-IDF", extractor="esp-app-desc")
+    scanner = Scanner([sig])
+    go_magic = (extractors.GO_BUILDINFO_MAGIC + b"\xff\xff") * 8
+    scanner.feed(ESP_APP_DESC_MAGIC * 8 + go_magic + extractors._MODINFO_END * 8)
+    limited = scanner.stats.limited
+    assert "ESP-IDF application descriptors: magic occurrence limit reached" in limited
+    assert "Go build info: magic occurrence limit reached" in limited
+    assert "Go module information: sentinel limit reached" in limited
+
+
+def test_a_terminated_string_beyond_the_checked_occurrences_is_noted():
+    sig = strings_sig("t", "t error one", "t error two", terminated_strings=("t error one",))
+    note = "t: occurrence limit reached before a NUL-terminated occurrence of string 1 was found"
+    scanner = Scanner([sig], ScanOptions(max_hits_per_item=2))
+    scanner.feed(b"t error one!" * 40 + b"t error one\x00")
+    assert note in scanner.stats.limited
+    found = Scanner([sig], ScanOptions(max_hits_per_item=2))
+    found.feed(b"t error one\x00" + b"t error one!" * 40)
+    assert found.stats.limited == ()
+
+
+# ------------------------------------------------------------------ text from the binary in reports
+
+
+def test_bidi_and_zero_width_characters_of_build_settings_become_question_marks():
+    settings = [("vcs.revision", "abc\u202edef\u200b"), ("x", "p\u2029q\u2066r")]
+    modinfo = format_modinfo("a/b", "v1.0.0", (), settings)
+    (runtime, _main) = scan(build_go_buildinfo("go1.21.5", modinfo), [go_sig()])
+    assert runtime.detail("build vcs.revision") == "abc?def?"
+    assert runtime.detail("build x") == "p?q?r"
+    assert scanner_module._plain("caf\u00e9 \u4e2d") == "caf\u00e9 \u4e2d"  # ordinary text is kept
+
+
+# ------------------------------------------------------------------ window-by-window pattern evaluation (GIL)
+
+
+def window_fixture(seed: int) -> bytes:
+    rng = random.Random(seed)
+    pieces = [
+        b"deflate 1.3.1 Copyright 1995-2024 Jean-loup Gailly and Mark Adler\x00",
+        b"incorrect header check\x00invalid distance too far back\x00",
+        "invalid distance too far back".encode("utf-16-le") + b"\x00\x00",
+        b"/opt/rs/.cargo/registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.197/src/de.rs\x00",
+        b"/rustc/82e1608dfa6e0b5569232559e3d385fea5a93112/library/std/src/io.rs\x00",
+        b"/build/zlib-1.2.13/inflate.c\x00",
+        b"OpenSSL 3.0.13 30 Jan 2024\x00",
+        b"GNU C Library (GNU libc) stable release version 2.35.\x00",
+        b"2024-01-15 17:01:13 1066602b2b1976fe58b5150777cced894af17c803e068f5918390d6915b46e1d\x00",
+        b"1.0.",
+        b"libcurl/8.5.0\x00sqlite-autoconf-3420000\x00",
+    ]
+    parts = []
+    for _ in range(rng.randint(5, 60)):
+        kind = rng.random()
+        if kind < 0.5:
+            parts.append(rng.choice(pieces))
+        elif kind < 0.8:
+            parts.append(bytes(rng.randrange(256) for _ in range(rng.randint(0, 200))))
+        else:
+            parts.append(bytes(rng.randint(0, 120)))
+    return b"".join(parts)
+
+
+@pytest.mark.parametrize("window", [64, 97])
+def test_scanner_results_are_the_same_with_tiny_windows(monkeypatch, window):
+    from lib_fingerprint.core import textindex
+
+    expected = []
+    for seed in range(12):
+        scanner = Scanner(SIGNATURES)
+        scanner.feed(window_fixture(seed), 0x1000)
+        expected.append((to_json(scanner.results()), scanner.stats))
+    monkeypatch.setattr(scanner_module, "SCAN_WINDOW", window)
+    monkeypatch.setattr(textindex, "SCAN_WINDOW", window)
+    for seed in range(12):
+        scanner = Scanner(SIGNATURES)
+        scanner.feed(window_fixture(seed), 0x1000)
+        assert (to_json(scanner.results()), scanner.stats) == expected[seed], seed
+
+
+def test_a_merged_window_is_searched_in_pieces(monkeypatch):
+    # Dense anchors merge into one window much larger than the scan window.
+    pattern = VersionPattern(r"(\d+\.\d+\.\d+)", near="1.0.", distance=4096)
+    sig = LibSignature(name="near", version_patterns=(pattern,))
+    data = (b"1.0." + b"\x00" * 296) * 64 + b"\x003.4.5\x00" + (b"1.0." + b"\x00" * 296) * 64
+    whole = scan(data, [sig])
+    calls = []
+    original = scanner_module._window_matches
+
+    def recording(regex, haystack, low, high):
+        calls.append(high - low)
+        return original(regex, haystack, low, high)
+
+    monkeypatch.setattr(scanner_module, "_window_matches", recording)
+    monkeypatch.setattr(scanner_module, "SCAN_WINDOW", 512)
+    assert scan(data, [sig]) == whole and [m.version for m in whole] == ["3.4.5"]
+    assert max(calls) > 512  # one merged window, evaluated piece by piece

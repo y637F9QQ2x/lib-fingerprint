@@ -76,47 +76,58 @@ the binary, and exports the result as a report or an SBOM.
 - Custom signatures from a JSON file: add, replace or disable built-in ones.
 - A command-line scanner for files outside Binary Ninja.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or
+clone (or copy) this repository into the Binary Ninja user plugin folder
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja. It needs Binary
+Ninja build 10601 or later with Python 3 and no other packages.
+
 ## Usage
 
-Commands are under the `Library Fingerprint` plugin menu:
+The commands are in the `Plugins > Library Fingerprint` menu:
 
 | Command | What it does |
 | --- | --- |
-| `Scan binary` | Scan the binary (by default the loaded segments plus file data no segment maps) and show the report |
-| `Scan selection` | Scan only the selected address range; the result is kept for this session only and never replaces the whole-binary report |
-| `Show last report` | Show the stored report again; when there is both a whole-binary and a selection report, choose which one (the newer is offered first) |
-| `Tag evidence from last report` | Tag every evidence location of the chosen report, and the functions that reference it, in one undo step |
-| `Remove evidence tags` | Delete every `Library Fingerprint` tag in one undo step |
-| `Export last report > JSON...` / `Markdown...` | Save the chosen report |
-| `Export last report > CycloneDX SBOM...` / `SPDX SBOM...` | Save the detected components of the chosen report as an SBOM |
-| `Export built-in signatures...` | Save the built-in signatures as a starting point for custom signatures |
+| `Plugins > Library Fingerprint > Scan binary` | Scan the binary (by default the loaded segments plus file data no segment maps) and show the report |
+| `Plugins > Library Fingerprint > Scan selection` | Scan only the selected address range; the result is kept for this session only and never replaces the whole-binary report |
+| `Plugins > Library Fingerprint > Show last report` | Show the stored report again; when there is both a whole-binary and a selection report, choose which one (the newer is offered first) |
+| `Plugins > Library Fingerprint > Tag evidence from last report` | Tag every evidence location of the chosen report, and the functions that reference it, in one undo step |
+| `Plugins > Library Fingerprint > Remove evidence tags` | Delete every `Library Fingerprint` tag in one undo step |
+| `Plugins > Library Fingerprint > Export last report > JSON...` / `Markdown...` | Save the chosen report |
+| `Plugins > Library Fingerprint > Export last report > CycloneDX SBOM...` / `SPDX SBOM...` | Save the detected components of the chosen report as an SBOM |
+| `Plugins > Library Fingerprint > Export built-in signatures...` | Save the built-in signatures as a starting point for custom signatures |
 
 Commands that need a report are disabled until a scan has stored one (the
 check reads a small entry stored next to the report, never the report
-itself). Only one scan runs per file at a time; cancel a running scan in the
-status bar.
+itself). Scans, and the loading, tagging and exporting of a stored report,
+run in the background. Only one scan or tagging run works on a file at a
+time; cancel a running scan in the status bar.
 
 ### Settings
 
-Settings are in the `Library Fingerprint` group (`libfingerprint.*`):
+Settings are in the `Library Fingerprint` group (keys `lib_fingerprint.*`).
+Earlier releases used the keys `libfingerprint.*`; each setting names its
+earlier key as an alias, so values saved under it carry over by
+themselves:
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| Minimum confidence | 0.3 | Matches below it are hidden; the report says how many and which |
-| Strings needed without a version | 2 | Distinct strings needed when no version string was found |
-| Symbols needed without a version | 3 | Distinct matching symbols needed to report a library by its symbols alone |
-| Report constant-only matches | off | Also report libraries seen only through lookup tables |
-| Data to scan | `mapped+unmapped` | `mapped+unmapped`: segments by address, then unmapped file data (ELF `.comment`, PE overlays...) by file offset; `mapped`: segments only; `raw`: the file as stored on disk (file offsets) |
-| Maximum data to scan (MiB) | 512 | Scanning stops there; the report says so. Zero-filled `.bss` does not count |
-| Search UTF-16 text | on | Also search wide (UTF-16LE) strings and banners |
-| Use symbol names | on | Use symbols as evidence; derive Go packages and Rust crates from names |
-| Read versions from source paths | on | Versions from build paths |
-| Custom signature file | none | JSON signature file (see below) |
-| Disabled signatures | none | Names (`OpenSSL`) or categories (`category:crypto`) to skip |
-| Decode Go build information | on | Go toolchain, settings and modules |
-| Report Rust crates | on | Crates and the toolchain commit |
-| Tag referencing functions | on | `Tag evidence` also tags referencing functions |
-| Save results in the database | on | Keep the whole-binary report in the `.bndb` (selection scans are never saved) |
+| Setting | Key | Default | Meaning |
+| --- | --- | --- | --- |
+| Minimum confidence | `lib_fingerprint.minConfidence` | 0.3 | Matches below it are hidden; the report says how many and which |
+| Strings needed without a version | `lib_fingerprint.minStringHits` | 2 | Distinct strings needed when no version string was found |
+| Symbols needed without a version | `lib_fingerprint.minSymbolHits` | 3 | Distinct matching symbols needed to report a library by its symbols alone |
+| Report constant-only matches | `lib_fingerprint.constantsAlone` | off | Also report libraries seen only through lookup tables |
+| Data to scan | `lib_fingerprint.scanSource` | `mapped+unmapped` | `mapped+unmapped`: segments by address, then unmapped file data (ELF `.comment`, PE overlays...) by file offset; `mapped`: segments only; `raw`: the file as stored on disk (file offsets) |
+| Maximum data to scan (MiB) | `lib_fingerprint.maxScanMegabytes` | 512 | Scanning stops there; the report says so. Zero-filled `.bss` does not count |
+| Search UTF-16 text | `lib_fingerprint.wideStrings` | on | Also search wide (UTF-16LE) strings and banners |
+| Use symbol names | `lib_fingerprint.useSymbols` | on | Use symbols as evidence; derive Go packages and Rust crates from names |
+| Read versions from source paths | `lib_fingerprint.sourcePaths` | on | Versions from build paths |
+| Custom signature file | `lib_fingerprint.customSignatures` | none | JSON signature file (see below) |
+| Disabled signatures | `lib_fingerprint.disabledSignatures` | none | Names (`OpenSSL`) or categories (`category:crypto`) to skip |
+| Decode Go build information | `lib_fingerprint.goBuildInfo` | on | Go toolchain, settings and modules |
+| Report Rust crates | `lib_fingerprint.rustCrates` | on | Crates and the toolchain commit |
+| Tag referencing functions | `lib_fingerprint.tagFunctions` | on | `Tag evidence` also tags referencing functions |
+| Save results in the database | `lib_fingerprint.storeResults` | on | Keep the whole-binary report in the `.bndb` (selection scans are never saved) |
 
 ## Reading the report
 
@@ -140,7 +151,8 @@ Settings are in the `Library Fingerprint` group (`libfingerprint.*`):
   build) such a value cannot be told apart from any other, so the version is
   left unknown rather than guessed.
 - Text from the binary (build settings, paths, banners) is shown as stored;
-  only control characters are replaced by `?`.
+  only control characters (including bidirectional and zero-width
+  formatting characters) are replaced by `?`.
 - **Offsets**: the header says whether offsets are virtual addresses or file
   offsets. Evidence from file data that no segment maps says
   `at file offset 0x...`; symbol evidence in a raw-file report says
@@ -208,7 +220,9 @@ box say why):
 - Every signature needs a non-weak version pattern, two error strings,
   symbols, symbol prefixes, path names, version symbols or an extractor.
 - `version_patterns`: `regex` (a checked subset: no backreferences, inline
-  flags or nested unbounded repeats; at most 512 characters), `group`
+  flags or nested unbounded repeats, and at most one ambiguous repeat or
+  alternation, such as `\d*\d` or `(?:a|ab)`, so matching is at most
+  quadratic in the window; at most 512 characters), `group`
   (default 1) or `template` (`"{1}.{2}.{3}"`), `anchor` (literal text of the
   regex, 2-64 characters; by default the regex's literal prefix), `weak`
   (only supplies a version), `identifier` (strong evidence reported as a
@@ -255,28 +269,107 @@ for match in outcome.report.matches:
 ```
 
 `scan_range(bv, start, length, ...)` scans an address range the same way.
-The core needs no Binary Ninja and scans files on disk (file offsets; symbols
-and pre-1.18 Go pointers need Binary Ninja):
+The command-line scanner needs no Binary Ninja and scans files on disk (file
+offsets; symbols and pre-1.18 Go pointers need Binary Ninja):
 
 ```
-python -m lib_fingerprint.core FILE... [-f text|markdown|json|cyclonedx|spdx] [-o OUT | --output-dir DIR]
+python -m lib_fingerprint FILE... [-f text|markdown|json|cyclonedx|spdx] [-o OUT | --output-dir DIR]
        [-s SIGNATURES.json] [-d NAME|category:NAME] [--min-confidence 0.3] [--no-wide]
 ```
 
 With several files, `json`, `cyclonedx` and `spdx` output is one JSON array
 with a document per file; `--output-dir` writes one file per input instead
 (`<name>.libs.json`, `.cdx.json`, `.spdx.json`, `.libs.md`, `.libs.txt`).
-Run it from the directory that contains the `lib_fingerprint` package.
+Run it from the directory that contains the `lib_fingerprint` package
+(earlier releases ran it as `python -m lib_fingerprint.core`).
+
+## Limitations
+
+- Only the first 512 MiB of data are scanned by default (setting
+  `Maximum data to scan (MiB)`); the report says when data was skipped.
+- Symbol evidence, version functions and Go build information in the
+  pre-1.18 pointer format need Binary Ninja; the command-line scanner reads
+  the file as stored on disk and has none of them.
+- Every string, constant and anchor is examined at a limited number of
+  occurrences, and the structured extractors stop at fixed counts (Go build
+  information, module texts, Rust crates, ESP-IDF descriptors); the report
+  lists every limit that was reached.
+- Dynamically linked libraries are not reported: imports name code the
+  binary does not contain.
+- Custom version patterns must keep to the checked regex subset; a pattern
+  with more than one ambiguous repeat or alternation is rejected, with a
+  message saying why.
+- Libraries that compile in no version text, number or characteristic
+  string cannot be told apart from other code.
+- Lookup tables are used as evidence only when they can be computed from a
+  public specification. bzip2's block randomisation table and Brotli's
+  static dictionary are not used, because they would have to be copied from
+  those projects; bzip2 and Brotli are recognized by their other evidence
+  (CRC table, messages, symbols and version functions).
+
+## Prior art
+
+Recognizing open-source libraries and their versions inside binaries is
+long-established work, and this plugin builds on ideas that the projects
+below developed and shared. Many thanks to their authors. Each of them does
+much more than this plugin, which is a small, partial helper that brings a
+part of the idea to Binary Ninja:
+
+- [Karta](https://github.com/CheckPointSW/Karta) by Check Point Research
+  (MIT license) is an IDA Pro plugin that identifies open-source libraries
+  and their versions in a binary and matches their functions. The idea of
+  this plugin, recognizing statically linked libraries by the strings and
+  version banners they compile in, comes from Karta.
+- [cve-bin-tool](https://github.com/intel/cve-bin-tool) by Intel
+  (GPL-3.0-or-later) finds known components and their versions in binaries
+  with its version checkers and reports their known vulnerabilities.
+- [syft](https://github.com/anchore/syft) by Anchore (Apache-2.0) generates
+  software bills of materials from container images and file systems,
+  including the Go build information and Rust crates of binaries.
+- Go's [debug/buildinfo](https://pkg.go.dev/debug/buildinfo) package and
+  `go version -m` by the Go Authors (BSD-3-Clause) read the build information
+  of Go binaries; they are the reference for that format.
+
+For vulnerability reports, whole container images or function-level
+matching, these tools are the right choice.
+
+No code from these projects is used; this implementation follows the public
+documentation of the Go build information format, Cargo's source layout, the
+ESP-IDF application descriptor and the CycloneDX 1.5, SPDX 2.3 and Package
+URL specifications. The built-in signatures were written for this plugin and
+are not taken from cve-bin-tool's checkers, Karta's identifiers or syft's
+classifiers. This plugin is not affiliated with or endorsed by Check Point
+Research, Intel, Anchore, the Go project or any of the projects whose
+libraries it reports.
 
 ## Development
 
 The core (`lib_fingerprint/core/`) uses only the Python standard library.
-Tests run against a fake `binaryninja` module, so Binary Ninja is not needed:
+Tests run against a fake `binaryninja` module, so Binary Ninja is not needed.
+Run what CI runs (Python 3.10 to 3.13):
 
 ```
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
+
+Environment variables of the optional checks:
+
+| Variable | Effect |
+| --- | --- |
+| `LIB_FINGERPRINT_PERF=1` | Runs the wall-clock check (skipped by default) that scanning a 64 MiB region never holds the GIL for 100 ms or more |
+| `BN_PYTHON_DIR=<dir>` | Binary Ninja's `python` directory for the API conformance test, which compares the test stub of the Binary Ninja API with the installed Python sources (by default the usual install locations are tried; without an installation the test is skipped, as on CI) |
 
 ## License
 
-MIT License, Copyright (c) 2026 Kazuma Matsumoto. See `LICENSE`.
+The built-in signatures quote short texts and names that libraries compile
+into their binaries (version banners, messages, function and directory
+names), only to recognize those libraries; these texts and names belong to
+their projects. The lookup tables are computed from public specifications,
+and the SQLite release table lists dates and check-in identifiers from
+SQLite's public release history (SQLite is in the public domain). The tests
+generate all of their data. Details are in
+[`lib_fingerprint/core/PROVENANCE.md`](lib_fingerprint/core/PROVENANCE.md).
+
+MIT, see [LICENSE](LICENSE).

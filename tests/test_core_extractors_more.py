@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import time
 
 import pytest
 
@@ -225,7 +226,7 @@ def test_find_go_modinfo_sentinels_skips_unusable_text():
 
 def test_crate_versions_with_build_metadata():
     data = (
-        b"/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/wasi-0.11.0+wasi-snapshot-preview1/src/lib.rs\x00"
+        b"/opt/rs/.cargo/registry/src/index.crates.io-6f17d22bba15001f/wasi-0.11.0+wasi-snapshot-preview1/src/lib.rs\x00"
         b"C:\\cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\wasi-0.13.3+wasi-0.2.2\\src\\lib.rs\x00"
     )
     crates, truncated = find_rust_crates(data)
@@ -238,7 +239,7 @@ def test_crate_versions_with_build_metadata():
 
 def test_git_and_vendored_crates():
     data = (
-        b"/root/.cargo/git/checkouts/tokio-a1b2c3d4e5f60718/7d4a9f2/tokio/src/lib.rs\x00"
+        b"/work/.cargo/git/checkouts/tokio-a1b2c3d4e5f60718/7d4a9f2/tokio/src/lib.rs\x00"
         b"/build/vendor/serde_json/src/de.rs\x00"
         b"/build/vendor/libc-0.2.150/src/unix/mod.rs\x00"
         b"/build/vendor/libc-0.2.150/src/lib.rs\x00"
@@ -297,7 +298,7 @@ def test_source_path_layouts():
         b"../openssl-3.0.8/crypto/evp/evp_enc.c\x00"
         b"C:\\src\\sqlite-autoconf-3420000\\sqlite3.c\x00"
         b"D:/vcpkg/buildtrees/libpng/src/v1.6.40-a37d483651.clean/png.c\x00"
-        b"/root/.conan/data/expat/2.5.0/_/_/package/x/expat.c\x00"
+        b"/work/.conan/data/expat/2.5.0/_/_/package/x/expat.c\x00"
         b"/nix/store/0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-curl-8.4.0-dev/include/curl.h\x00"
     )
     found, truncated = find_source_paths(data, NAMES, base=0x100)
@@ -386,3 +387,64 @@ def test_esp_descs_reject_noise(data):
 
 def test_esp_descs_limit():
     assert len(find_esp_app_descs(esp_desc() * 4, limit=2)) == 2
+
+
+# ------------------------------------------------------------------ crafted floods of magic numbers and sentinels
+
+
+def test_magic_floods_cost_bounded_work_and_are_reported():
+    # Every occurrence of the magic is examined until the cap; none of them is a valid structure.
+    esp = ESP_APP_DESC_MAGIC * (1 << 19)  # 2 MiB, every occurrence aligned
+    aligned_go = (GO_BUILDINFO_MAGIC + b"\xff\xff") * (1 << 17)  # aligned headers with an invalid pointer size
+    ends = extractors._MODINFO_END * (1 << 17)  # end sentinels without a start sentinel
+    start = time.process_time()
+    descs, truncated = extractors._find_esp_app_descs(esp)
+    assert descs == [] and truncated
+    for data in (aligned_go, b"\x00" + aligned_go):  # aligned and unaligned occurrences
+        result = scan_go(data)
+        assert result.infos == [] and result.pointer_headers == [] and result.truncated
+    infos, truncated = extractors._find_go_modinfo_sentinels(ends)
+    assert infos == [] and truncated
+    # An algorithmic bound, not a benchmark: without the caps this takes minutes.
+    assert time.process_time() - start < 30
+
+
+def test_limits_stop_the_loops_and_say_so(monkeypatch):
+    monkeypatch.setattr(extractors, "MAX_MAGIC_CANDIDATES", 3)
+    assert extractors._find_esp_app_descs(ESP_APP_DESC_MAGIC * 8) == ([], True)
+    assert scan_go((GO_BUILDINFO_MAGIC + b"\xff\xff") * 8).truncated
+    assert extractors._find_go_modinfo_sentinels(extractors._MODINFO_END * 8) == ([], True)
+    # Few occurrences: nothing is cut short.
+    assert extractors._find_esp_app_descs(ESP_APP_DESC_MAGIC * 2) == ([], False)
+    assert not scan_go(GO_BUILDINFO_MAGIC + b"\xff\xff").truncated
+    assert extractors._find_go_modinfo_sentinels(wrapped(MODINFO)) == (find_go_modinfo_sentinels(wrapped(MODINFO)), False)
+    # The public functions keep their signatures and results.
+    assert len(extractors._find_esp_app_descs(esp_desc() * 3, limit=2)[0]) == 2
+    assert extractors._find_esp_app_descs(esp_desc() * 3, limit=2)[1] is True
+
+
+def test_a_decoy_start_sentinel_does_not_hide_the_module_text():
+    real = wrapped(MODINFO)
+    # A start sentinel before the real one used to pair with the real end sentinel and fail to decode.
+    decoy = extractors._MODINFO_START + b"\xff\xfe not module text"
+    (info,) = find_go_modinfo_sentinels(decoy + real, base=0x100)
+    assert info.main.path == "example.com/old" and info.offset == 0x100 + len(decoy)
+    assert info.length == len(real)
+    # A start sentinel without an end sentinel used to stop the search.
+    lone = extractors._MODINFO_START + b"no end here" + bytes(40)
+    (info,) = find_go_modinfo_sentinels(lone + real)
+    assert info.deps[0].path == "github.com/pkg/errors" and info.offset == len(lone)
+    # An end sentinel without a start sentinel is skipped, not a reason to stop.
+    found = find_go_modinfo_sentinels(extractors._MODINFO_END + bytes(16) + real + real)
+    assert [item.main.path for item in found] == ["example.com/old", "example.com/old"]
+
+
+def test_pointer_decoys_do_not_hide_an_inline_blob():
+    pointer = build_go_pointer_header(0x1000, 0x2000)
+    inline = build_go_buildinfo("go1.22.1", format_modinfo("a.io/b", "v1.0.0"))
+    assert len(pointer) % 16 == 0
+    result = scan_go(pointer * 16 + inline)
+    assert len(result.pointer_headers) == 16 and [info.go_version for info in result.infos] == ["1.22.1"]
+    assert not result.truncated
+    more = scan_go(pointer * 17 + inline)
+    assert len(more.pointer_headers) == 16 and len(more.infos) == 1 and more.truncated

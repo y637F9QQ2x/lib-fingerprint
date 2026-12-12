@@ -409,7 +409,7 @@ def test_find_go_buildinfo_limit_counts_found_and_rejected():
 
 # ------------------------------------------------------------------ find_rust_crates
 
-UNIX_PATH = b"/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.197/src/de.rs"
+UNIX_PATH = b"/opt/rs/.cargo/registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.197/src/de.rs"
 WIN_PATH = b"C:\\Users\\u\\.cargo\\registry\\src\\index.crates.io-6f17d22bba15001f\\proc-macro2-1.0.78\\src\\lib.rs"
 
 

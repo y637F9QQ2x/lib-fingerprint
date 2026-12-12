@@ -31,6 +31,7 @@ from lib_fingerprint.core.config import (
     RunConfig,
     SettingSpec,
     config_from_values,
+    legacy_key,
     setting_properties,
     settings_summary,
 )
@@ -103,6 +104,7 @@ def test_setting_properties_number_with_bounds():
         "default": 0.3,
         "description": spec_for(KEY_MIN_CONFIDENCE).description,
         "ignore": ["SettingsProjectScope"],
+        "aliases": ["libfingerprint.minConfidence"],
         "minValue": 0.0,
         "maxValue": 1.0,
     }
@@ -121,7 +123,7 @@ def test_setting_properties_array():
     props = json.loads(setting_properties(spec_for(KEY_DISABLED_SIGNATURES)))
     assert props["type"] == "array" and props["default"] == []
     # Only properties of Binary Ninja's documented settings schema are used.
-    assert set(props) == {"title", "type", "default", "description", "ignore"}
+    assert set(props) == {"title", "type", "default", "description", "ignore", "aliases"}
 
 
 def test_custom_signature_file_has_a_file_chooser():
@@ -131,9 +133,37 @@ def test_custom_signature_file_has_a_file_chooser():
 
 def test_only_documented_schema_properties_are_used():
     documented = {"title", "type", "default", "description", "ignore", "minValue", "maxValue", "enum",
-                  "enumDescriptions", "uiSelectionAction"}
+                  "enumDescriptions", "uiSelectionAction", "aliases"}
     for spec in SETTINGS:
         assert set(json.loads(setting_properties(spec))) <= documented
+
+
+#: The keys released versions used (group ``libfingerprint``). Values users saved under them must keep applying.
+RELEASED_KEYS = {
+    "libfingerprint.minConfidence", "libfingerprint.minStringHits", "libfingerprint.minSymbolHits",
+    "libfingerprint.constantsAlone", "libfingerprint.scanSource", "libfingerprint.maxScanMegabytes",
+    "libfingerprint.wideStrings", "libfingerprint.useSymbols", "libfingerprint.sourcePaths",
+    "libfingerprint.customSignatures", "libfingerprint.disabledSignatures", "libfingerprint.goBuildInfo",
+    "libfingerprint.rustCrates", "libfingerprint.tagFunctions", "libfingerprint.storeResults",
+}
+
+
+def test_settings_use_the_package_name_and_alias_every_released_key():
+    assert SETTINGS_GROUP == "lib_fingerprint" and config.LEGACY_SETTINGS_GROUP == "libfingerprint"
+    aliases = {}
+    for spec in SETTINGS:
+        assert spec.key.startswith("lib_fingerprint.")
+        (alias,) = json.loads(setting_properties(spec))["aliases"]
+        assert alias == legacy_key(spec.key) == "libfingerprint." + spec.key.split(".", 1)[1]
+        aliases[alias] = spec.key
+    # Every key a released version registered is the alias of exactly one current key.
+    assert set(aliases) == RELEASED_KEYS and len(set(aliases.values())) == len(RELEASED_KEYS)
+
+
+@pytest.mark.parametrize("key", ["other.minConfidence", "lib_fingerprint", "lib_fingerprint.", "", "libfingerprint.x"])
+def test_legacy_key_is_empty_outside_the_settings_group(key):
+    assert legacy_key(key) == ""
+    assert "aliases" not in json.loads(setting_properties(SettingSpec(key, "boolean", "T", "D", True)))
 
 
 def test_setting_properties_plain_boolean_and_string():
@@ -192,7 +222,7 @@ def test_all_values_applied():
         KEY_CONSTANTS_ALONE: True,
         KEY_SCAN_SOURCE: "raw",
         KEY_MAX_SCAN_MIB: 3,
-        KEY_CUSTOM_SIGNATURES: "  C:/sigs/extra.json \n",
+        KEY_CUSTOM_SIGNATURES: "  sigs/extra.json \n",
         KEY_GO_BUILDINFO: False,
         KEY_RUST_CRATES: False,
         KEY_STORE_RESULTS: False,
@@ -214,7 +244,7 @@ def test_all_values_applied():
     assert cfg.scan.go_buildinfo is False and cfg.scan.rust_crates is False
     assert cfg.source == "raw"
     assert cfg.max_scan_bytes == 3 * 1024 * 1024
-    assert cfg.custom_signatures == "C:/sigs/extra.json"
+    assert cfg.custom_signatures == "sigs/extra.json"
     assert cfg.store_results is False
 
 
@@ -368,7 +398,7 @@ def test_long_bad_value_is_truncated_in_message():
     assert cfg.source == "mapped+unmapped"
 
 
-@pytest.mark.parametrize("value", [None, 5, b"C:/sigs.json", ["a"], "a" * 4097, "C:/sigs\x00.json"])
+@pytest.mark.parametrize("value", [None, 5, b"sigs.json", ["a"], "a" * 4097, "sigs\x00.json"])
 def test_bad_custom_path_is_ignored(value):
     cfg, problems = config_from_values({KEY_CUSTOM_SIGNATURES: value})
     assert problems == [f"{KEY_CUSTOM_SIGNATURES}: not a usable path; ignoring it"]
@@ -451,14 +481,14 @@ def test_disabled_list_is_capped():
 
 
 def test_settings_summary_lists_every_option():
-    cfg, _ = config_from_values({KEY_CUSTOM_SIGNATURES: "C:/x.json", KEY_WIDE_STRINGS: False})
+    cfg, _ = config_from_values({KEY_CUSTOM_SIGNATURES: "x.json", KEY_WIDE_STRINGS: False})
     pairs = dict(settings_summary(cfg))
     assert pairs["min confidence"] == "0.30" and pairs["strings needed"] == "2"
     assert pairs["symbols needed"] == "3" and pairs["constants alone"] == "off"
     assert pairs["data"] == "mapped+unmapped" and pairs["limit"] == "512 MiB"
     assert pairs["UTF-16"] == "off" and pairs["symbols"] == "on" and pairs["source paths"] == "on"
     assert pairs["Go build info"] == "on" and pairs["Rust crates"] == "on"
-    assert pairs["custom signatures"] == "C:/x.json"
+    assert pairs["custom signatures"] == "x.json"
     assert "disabled" not in pairs
     cfg, _ = config_from_values({KEY_DISABLED_SIGNATURES: ["zlib", "category:media"]})
     assert dict(settings_summary(cfg))["disabled"] == "zlib, category:media"

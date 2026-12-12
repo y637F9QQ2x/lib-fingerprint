@@ -1,4 +1,10 @@
-"""Plugin settings: schema definitions and validation of the values read back."""
+"""Plugin settings: schema definitions and validation of the values read back.
+
+The settings live in the group ``lib_fingerprint`` (keys
+``lib_fingerprint.<name>``). Earlier releases used the group
+``libfingerprint``; every setting names its earlier key as an alias
+(:func:`legacy_key`), so values saved under it keep applying.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +12,9 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
+from .models import MAX_DETAIL_VALUE, clip_text
 from .scanner import ScanOptions
 
 __all__ = [
@@ -26,6 +34,7 @@ __all__ = [
     "KEY_TAG_FUNCTIONS",
     "KEY_USE_SYMBOLS",
     "KEY_WIDE_STRINGS",
+    "LEGACY_SETTINGS_GROUP",
     "SCAN_SOURCES",
     "SETTINGS",
     "SETTINGS_GROUP",
@@ -33,27 +42,30 @@ __all__ = [
     "RunConfig",
     "SettingSpec",
     "config_from_values",
+    "legacy_key",
     "setting_properties",
     "settings_summary",
 ]
 
-SETTINGS_GROUP = "libfingerprint"
+SETTINGS_GROUP = "lib_fingerprint"
 SETTINGS_GROUP_TITLE = "Library Fingerprint"
-KEY_MIN_CONFIDENCE = "libfingerprint.minConfidence"
-KEY_MIN_STRING_HITS = "libfingerprint.minStringHits"
-KEY_MIN_SYMBOL_HITS = "libfingerprint.minSymbolHits"
-KEY_CONSTANTS_ALONE = "libfingerprint.constantsAlone"
-KEY_SCAN_SOURCE = "libfingerprint.scanSource"
-KEY_MAX_SCAN_MIB = "libfingerprint.maxScanMegabytes"
-KEY_WIDE_STRINGS = "libfingerprint.wideStrings"
-KEY_USE_SYMBOLS = "libfingerprint.useSymbols"
-KEY_SOURCE_PATHS = "libfingerprint.sourcePaths"
-KEY_CUSTOM_SIGNATURES = "libfingerprint.customSignatures"
-KEY_DISABLED_SIGNATURES = "libfingerprint.disabledSignatures"
-KEY_GO_BUILDINFO = "libfingerprint.goBuildInfo"
-KEY_RUST_CRATES = "libfingerprint.rustCrates"
-KEY_TAG_FUNCTIONS = "libfingerprint.tagFunctions"
-KEY_STORE_RESULTS = "libfingerprint.storeResults"
+#: Settings group of earlier releases; its keys are aliases of the current ones (see :func:`legacy_key`).
+LEGACY_SETTINGS_GROUP = "libfingerprint"
+KEY_MIN_CONFIDENCE = "lib_fingerprint.minConfidence"
+KEY_MIN_STRING_HITS = "lib_fingerprint.minStringHits"
+KEY_MIN_SYMBOL_HITS = "lib_fingerprint.minSymbolHits"
+KEY_CONSTANTS_ALONE = "lib_fingerprint.constantsAlone"
+KEY_SCAN_SOURCE = "lib_fingerprint.scanSource"
+KEY_MAX_SCAN_MIB = "lib_fingerprint.maxScanMegabytes"
+KEY_WIDE_STRINGS = "lib_fingerprint.wideStrings"
+KEY_USE_SYMBOLS = "lib_fingerprint.useSymbols"
+KEY_SOURCE_PATHS = "lib_fingerprint.sourcePaths"
+KEY_CUSTOM_SIGNATURES = "lib_fingerprint.customSignatures"
+KEY_DISABLED_SIGNATURES = "lib_fingerprint.disabledSignatures"
+KEY_GO_BUILDINFO = "lib_fingerprint.goBuildInfo"
+KEY_RUST_CRATES = "lib_fingerprint.rustCrates"
+KEY_TAG_FUNCTIONS = "lib_fingerprint.tagFunctions"
+KEY_STORE_RESULTS = "lib_fingerprint.storeResults"
 
 #: ``mapped+unmapped`` scans the segments by address and then the file data no segment maps.
 SCAN_SOURCES = ("mapped+unmapped", "mapped", "raw")
@@ -173,11 +185,28 @@ SETTINGS: tuple[SettingSpec, ...] = (
     ),
 )
 
-_SPECS = {spec.key: spec for spec in SETTINGS}
+_SPECS = MappingProxyType({spec.key: spec for spec in SETTINGS})
+
+
+def legacy_key(key: str) -> str:
+    """The key that the setting ``key`` had in earlier releases (``libfingerprint.<name>``).
+
+    ``""`` for a key outside the plugin's settings group.
+    """
+    group, dot, name = str(key).partition(".")
+    if group != SETTINGS_GROUP or not dot or not name:
+        return ""
+    return LEGACY_SETTINGS_GROUP + "." + name
 
 
 def setting_properties(spec: SettingSpec) -> str:
-    """JSON properties string for ``Settings.register_setting``."""
+    """JSON properties string for ``Settings.register_setting``.
+
+    ``aliases`` names the setting's key of earlier releases: Binary Ninja then
+    reads a value saved under that key as the value of the current one (and
+    rewrites the settings file with the current key), so renaming the
+    settings group loses no user value.
+    """
     props: dict[str, object] = {
         "title": spec.title,
         "type": spec.kind,
@@ -185,6 +214,9 @@ def setting_properties(spec: SettingSpec) -> str:
         "description": spec.description,
         "ignore": ["SettingsProjectScope"],
     }
+    legacy = legacy_key(spec.key)
+    if legacy:
+        props["aliases"] = [legacy]
     if spec.minimum is not None:
         props["minValue"] = spec.minimum
     if spec.maximum is not None:
@@ -348,7 +380,8 @@ def settings_summary(config: RunConfig) -> tuple[tuple[str, str], ...]:
         ("source paths", _onoff(scan.source_paths)),
         ("Go build info", _onoff(scan.go_buildinfo)),
         ("Rust crates", _onoff(scan.rust_crates)),
-        ("custom signatures", config.custom_signatures or "none"),
+        # A path may be longer than a report setting value can be.
+        ("custom signatures", clip_text(config.custom_signatures, MAX_DETAIL_VALUE) or "none"),
     ]
     if config.disabled:
         pairs.append(("disabled", ", ".join(config.disabled)[:400]))

@@ -1,11 +1,11 @@
 """Well-known tables that compiled libraries embed, computed from their definitions.
 
-Nothing here is copied from a binary: every table is generated from the
-algorithm's specification (CRC polynomials, the AES field, FIPS 180-4 prime
-roots, RFC 1951 code tables) and checked against published known answers in
-the tests. The one exception is :data:`BZIP2_RAND_NUMS_PREFIX`, the first
-entries of bzip2's ``BZ2_rNums`` table (``randtable.c``), which has no
-closed form.
+Nothing here is copied from a binary or from any library's source code: every
+table is generated from a public specification (the CRC polynomials, the AES
+field of FIPS-197, the FIPS 180-4 prime roots, the RFC 1951 code tables) and
+checked against published known answers in the tests. Tables that can only
+be copied, such as bzip2's block randomisation table, are deliberately not
+used.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ __all__ = [
     "AES_INV_SBOX",
     "AES_SBOX",
     "AES_TE0",
-    "BZIP2_RAND_NUMS_PREFIX",
     "CRC64_XZ_TABLE",
     "CRC32_MSB_TABLE",
     "CRC32_TABLE",
@@ -195,8 +194,6 @@ def _deflate_length_code() -> bytes:
 DEFLATE_DIST_CODE = _deflate_dist_code()
 #: zlib's ``_length_code``: DEFLATE length code (minus 257) of lengths 3-258.
 DEFLATE_LENGTH_CODE = _deflate_length_code()
-#: First entries of bzip2's ``BZ2_rNums`` randomisation table.
-BZIP2_RAND_NUMS_PREFIX = (619, 720, 127, 481, 931, 816, 813, 233, 566, 247)
 
 
 def pack_words(words: Iterable[int], width: int, big_endian: bool = False) -> bytes:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 
 import binaryninja as bn
@@ -37,7 +38,7 @@ from lib_fingerprint.bn_adapter import (
 from lib_fingerprint.core import config
 from lib_fingerprint.core.extractors import build_go_pointer_header, format_modinfo
 from lib_fingerprint.core import extractors
-from lib_fingerprint.core.models import Hit, LibMatch, Report
+from lib_fingerprint.core.models import MAX_DETAIL_VALUE, MAX_TEXT_LENGTH, Hit, LibMatch, Report
 from lib_fingerprint.core.reporter import to_json
 from lib_fingerprint.core.signatures import SIGNATURES
 
@@ -247,7 +248,7 @@ def test_scan_records_identity_settings_and_notes():
     outcome = scan_view(view, SIGNATURES, run_config(), notes=["Setting problem: x"])
     report = outcome.report
     assert report.sha256 == hashlib.sha256(bytes(view.file.raw.data)).hexdigest()
-    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.0")
+    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.1")
     assert re.fullmatch(r"[0-9a-f]{64}", report.signature_digest)
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", report.created)
     assert dict(report.settings)["data"] == "mapped+unmapped"
@@ -608,6 +609,145 @@ def test_cancel_while_reading_symbols():
 
     outcome = scan_view(view, SIGNATURES[:2], run_config(**{config.KEY_SCAN_SOURCE: "mapped"}), should_cancel=cancel)
     assert outcome.cancelled and outcome.report.stats.cancelled
+    assert outcome.report.stats.bytes_scanned == 0x2000  # the data was scanned: the symbol loop was cancelled
     examined = list(bn_adapter._defined_symbols(view, lambda: False))
     assert len(examined) == 5000
     assert list(bn_adapter._defined_symbols(view, lambda: True)) == []
+
+
+# ------------------------------------------------------------------ short reads (unreadable holes)
+
+
+class HoleyView(bn.FakeBinaryView):
+    """A view whose reads stop at an unreadable range, like Binary Ninja's (with ``get_next_valid_offset``)."""
+
+    def __init__(self, data, hole, **kwargs):
+        super().__init__(data, **kwargs)
+        self.hole = hole
+
+    def read(self, addr, length):
+        self.read_calls.append((addr, length))
+        low, high = self.hole
+        if low <= addr < high or addr < self.start or addr >= self.end:
+            return b""
+        stop = min(addr + length, self.end, low if addr < low else self.end)
+        return bytes(self.data[addr - self.start : stop - self.start])
+
+    def get_next_valid_offset(self, addr):
+        low, high = self.hole
+        return high if low <= addr < high else addr
+
+
+def test_a_selection_across_an_unreadable_gap_is_scanned():
+    data = bytearray(0x3000)
+    data[0x2100 : 0x2100 + len(ZLIB_TEXT)] = ZLIB_TEXT
+    view = HoleyView(bytes(data), (0x401000, 0x402000), start=0x400000)
+    outcome = scan_range(view, 0x400000, 0x3000, SIGNATURES, run_config())
+    report = outcome.report
+    # The data behind the hole was found and only the readable bytes count as scanned.
+    assert [m.lib for m in report.matches] == ["zlib"] and report.matches[0].first_offset == 0x402100
+    assert report.stats.bytes_scanned == 0x2000 and not outcome.cancelled
+    # The read after the hole starts at the next readable address.
+    assert (0x402000, 0x1000) in view.read_calls
+
+
+def test_short_reads_never_yield_more_new_bytes_than_data():
+    view = HoleyView(bytes(range(256)) * 16, (0x400, 0x800), start=0)
+    chunks = list(iter_chunks(view, [(0, 0x1000)], _Budget(1 << 20), chunk_size=0x300, overlap=0x40))
+    assert all(0 < fresh <= len(data) for _start, data, fresh in chunks)
+    assert sum(fresh for _start, _data, fresh in chunks) == 0xC00  # every readable byte once
+    assert [start for start, _data, _fresh in chunks][:3] == [0, 0x2C0, 0x800]
+
+
+def test_a_range_past_the_end_of_the_view_no_longer_fails():
+    view = bn.FakeBinaryView(ZLIB_TEXT, start=0x1000)
+    outcome = scan_range(view, 0x1000, 0x10000, SIGNATURES, run_config())
+    assert [m.lib for m in outcome.report.matches] == ["zlib"]
+    assert outcome.report.stats.bytes_scanned == len(ZLIB_TEXT)
+
+
+# ------------------------------------------------------------------ notes and settings always fit a report
+
+
+def test_long_disabled_lists_never_break_a_scan():
+    names = [sig.name for sig in SIGNATURES] + ["category:crypto", "nosuch"]
+    cfg = run_config(**{config.KEY_DISABLED_SIGNATURES: names})
+    signature_set = load_signatures(cfg.custom_signatures, cfg.disabled)
+    assert all(len(note) <= MAX_TEXT_LENGTH for note in signature_set.notes)
+    assert signature_set.notes[0].startswith("Disabled signatures: ") and " more." in signature_set.notes[0]
+    outcome = scan_view(elf_view(ZLIB_TEXT), signature_set.signatures, cfg, notes=signature_set.notes)
+    assert all(len(note) <= MAX_TEXT_LENGTH for note in outcome.report.notes)
+
+
+def test_a_long_custom_signature_path_never_breaks_a_scan(tmp_path):
+    path = str(tmp_path.joinpath(*["d" * 100] * 6, "sigs.json"))
+    assert len(path) > 600
+    cfg = run_config(**{config.KEY_CUSTOM_SIGNATURES: path})
+    signature_set = load_signatures(cfg.custom_signatures, cfg.disabled)
+    assert signature_set.failed and all(len(note) <= MAX_TEXT_LENGTH for note in signature_set.notes)
+    assert "were NOT loaded" in signature_set.notes[0]
+    outcome = scan_view(elf_view(ZLIB_TEXT), signature_set.signatures, cfg, notes=signature_set.notes)
+    report = outcome.report
+    assert len(dict(report.settings)["custom signatures"]) <= MAX_DETAIL_VALUE
+    assert all(len(note) <= MAX_TEXT_LENGTH for note in report.notes)
+    assert "zlib" in [m.lib for m in report.matches]
+
+
+def test_load_signatures_reads_only_regular_files(tmp_path):
+    result = load_signatures(str(tmp_path))  # a directory
+    assert result.failed and result.signatures is SIGNATURES
+    assert "not a regular file" in result.notes[0]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs need a POSIX system")
+def test_load_signatures_does_not_block_on_a_fifo(tmp_path):
+    fifo = tmp_path / "sigs.json"
+    os.mkfifo(fifo)
+    result = load_signatures(str(fifo))
+    assert result.failed and "not a regular file" in result.notes[0]
+
+
+# ------------------------------------------------------------------ stored reports always load again
+
+
+def big_report(matches: int, hits: int) -> Report:
+    return Report(
+        matches=tuple(
+            LibMatch(f"lib{number}", "1.0", 0.9, ("evidence",), ("1.0",), "compression",
+                     tuple(Hit("string", 0x400000 + index, 4, "x" * 40) for index in range(hits)))
+            for number in range(matches)
+        ),
+        source="big.bin",
+    )
+
+
+def test_a_report_too_large_to_store_whole_keeps_fewer_hits(monkeypatch):
+    monkeypatch.setattr(bn_adapter, "MAX_REPORT_BYTES", 100_000)
+    report = big_report(4, 600)
+    assert len(to_json(report)) > 100_000
+    view = elf_view()
+    assert store_report(view, report) is True
+    loaded, problem = load_report(view)
+    assert problem is None and loaded is not None
+    assert [len(match.hits) for match in loaded.matches] == [bn_adapter.MAX_STORED_HITS] * 4
+    assert [match.evidence for match in loaded.matches] == [match.evidence for match in report.matches]
+    assert "were kept" in loaded.notes[-1]
+
+
+def test_a_report_too_large_even_with_fewer_hits_is_not_stored(monkeypatch):
+    monkeypatch.setattr(bn_adapter, "MAX_REPORT_BYTES", 2_000)
+    view = elf_view()
+    assert store_report(view, big_report(40, 70)) is False
+    assert load_report(view) == (None, None) and not has_report(view)
+    assert any(level == "warn" and "was not stored" in text for level, text in bn.LOG)
+
+
+def test_a_report_from_a_newer_version_is_not_called_damaged():
+    view = elf_view()
+    document = json.loads(to_json(sample_report()))
+    document["format_version"] = 99
+    view.metadata[METADATA_KEY] = json.dumps(document)
+    report, problem = load_report(view)
+    assert report is None
+    assert problem.startswith("the stored report was written by a newer version of Library Fingerprint")
+    assert "damaged" not in problem

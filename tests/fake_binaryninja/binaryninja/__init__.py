@@ -203,11 +203,23 @@ _SETTING_TYPES = {"boolean": bool, "number": (int, float), "string": str, "array
 
 
 class Settings:
-    """Shared, dict-backed settings store with schema validation."""
+    """Shared, dict-backed settings store with schema validation.
+
+    ``values`` is the user scope (the user's settings file). A test can put
+    a key there before it is registered, as a settings file written by an
+    earlier version does. ``aliases`` follows what Binary Ninja 6.0 does with
+    the ``aliases`` property (checked against the real core with a private
+    Settings instance): a value saved under an alias key is read as the
+    value of the registered key, and is moved to that key when the setting
+    is registered (Binary Ninja rewrites the settings file); ``contains`` is
+    true for an alias; reading an unknown key with ``get_*_with_scope``
+    gives a zero value and ``SettingsInvalidScope``.
+    """
 
     groups: dict[str, str] = {}
     schema: dict[str, dict[str, Any]] = {}
     values: dict[str, Any] = {}
+    aliases: dict[str, str] = {}
 
     def __init__(self, instance_id: str = "default") -> None:
         self.instance_id = instance_id
@@ -233,24 +245,48 @@ class Settings:
             return False
         if "enum" in props and default not in props["enum"]:
             return False
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) and alias for alias in aliases):
+            return False
         if key in Settings.schema:
             return False
         Settings.schema[key] = props
+        for alias in aliases:
+            if alias in Settings.schema:  # a registered setting of its own keeps its value
+                continue
+            Settings.aliases[alias] = key
+            if alias in Settings.values:
+                saved = Settings.values.pop(alias)
+                Settings.values.setdefault(key, saved)
         return True
 
     def contains(self, key: str) -> bool:
-        return key in Settings.schema
+        return key in Settings.schema or key in Settings.aliases
 
     def keys(self) -> list[str]:
         return sorted(Settings.schema)
 
+    @staticmethod
+    def _resolve(key: str) -> str:
+        return key if key in Settings.schema else Settings.aliases.get(key, key)
+
     def _get(self, key: str, expected: Any) -> Any:
+        key = self._resolve(key)
         if key not in Settings.schema:
             raise KeyError(key)
         value = Settings.values.get(key, Settings.schema[key].get("default"))
         if not isinstance(value, expected) or (expected is not bool and isinstance(value, bool)):
             raise TypeError(f"setting {key} has type {type(value).__name__}")
         return value
+
+    def _get_with_scope(self, key: str, expected: Any, empty: Any, scope: Any) -> tuple[Any, SettingsScope]:
+        key = self._resolve(key)
+        if key not in Settings.schema:
+            return empty, SettingsScope.SettingsInvalidScope
+        if key in Settings.values and scope in (SettingsScope.SettingsAutoScope, SettingsScope.SettingsUserScope):
+            return self._get(key, expected), SettingsScope.SettingsUserScope
+        default = Settings.schema[key].get("default")
+        return (empty if default is None else default), SettingsScope.SettingsDefaultScope
 
     def get_bool(self, key: str, resource: Any = None) -> bool:
         return bool(self._get(key, bool))
@@ -267,7 +303,32 @@ class Settings:
     def get_string_list(self, key: str, resource: Any = None) -> list[str]:
         return list(self._get(key, list))
 
+    def get_bool_with_scope(
+        self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope
+    ) -> tuple[bool, SettingsScope]:
+        value, found = self._get_with_scope(key, bool, False, scope)
+        return bool(value), found
+
+    def get_double_with_scope(
+        self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope
+    ) -> tuple[float, SettingsScope]:
+        value, found = self._get_with_scope(key, (int, float), 0.0, scope)
+        return float(value), found
+
+    def get_string_with_scope(
+        self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope
+    ) -> tuple[str, SettingsScope]:
+        value, found = self._get_with_scope(key, str, "", scope)
+        return str(value), found
+
+    def get_string_list_with_scope(
+        self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope
+    ) -> tuple[list[str], SettingsScope]:
+        value, found = self._get_with_scope(key, list, [], scope)
+        return list(value), found
+
     def _set(self, key: str, value: Any) -> bool:
+        key = self._resolve(key)
         if key not in Settings.schema:
             return False
         Settings.values[key] = value
@@ -291,7 +352,7 @@ class Settings:
         return self._set(key, list(value))
 
     def reset(self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> bool:
-        Settings.values.pop(key, None)
+        Settings.values.pop(self._resolve(key), None)
         return True
 
 
@@ -818,6 +879,7 @@ def reset_fake_state() -> None:
     Settings.groups.clear()
     Settings.schema.clear()
     Settings.values.clear()
+    Settings.aliases.clear()
     LOG.clear()
     REPORTS.clear()
     MESSAGES.clear()

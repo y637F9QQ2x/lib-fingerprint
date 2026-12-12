@@ -1,4 +1,4 @@
-"""Command-line scan of files outside Binary Ninja: ``python -m lib_fingerprint.core FILE...``.
+"""Command-line scan of files outside Binary Ninja: ``python -m lib_fingerprint FILE...``.
 
 The file is scanned as stored on disk (offsets are file offsets) with the
 built-in signatures, optionally extended by a signature file. Symbols and
@@ -9,6 +9,9 @@ With several files, the JSON formats (``json``, ``cyclonedx``, ``spdx``)
 are written to standard output as one JSON array of documents (one per
 file), so the output stays valid JSON; ``--output-dir`` writes one file per
 input instead.
+
+This module reads and writes files, so it lives outside the core (which
+works on bytes only); it needs no Binary Ninja.
 """
 
 from __future__ import annotations
@@ -16,23 +19,26 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import stat
 import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
 
-from . import __version__
-from .errors import ParseError
-from .models import Report
-from .reporter import to_json, to_markdown, to_text
-from .sbom import to_cyclonedx, to_spdx
-from .scanner import ScanOptions, Scanner
-from .sigfile import MAX_SIGNATURE_FILE_BYTES, parse_signature_file, signature_digest
-from .signatures import SIGNATURES, merge_signatures, select_signatures
+from .core import __version__
+from .core.errors import ParseError
+from .core.models import MAX_TEXT_LENGTH, Report, clip_text, name_list
+from .core.reporter import to_json, to_markdown, to_text
+from .core.sbom import to_cyclonedx, to_spdx
+from .core.scanner import ScanOptions, Scanner
+from .core.sigfile import MAX_SIGNATURE_FILE_BYTES, parse_signature_file, signature_digest
+from .core.signatures import SIGNATURES, merge_signatures, select_signatures
 
 __all__ = ["main", "scan_file"]
 
 CHUNK_SIZE = 64 << 20
 CHUNK_OVERLAP = 1 << 20
+#: Characters of a signature file path shown in a note.
+MAX_SHOWN_PATH = 240
 FORMATS = ("text", "markdown", "json", "cyclonedx", "spdx")
 #: Formats whose documents are JSON (combined into an array for several files).
 JSON_FORMATS = ("json", "cyclonedx", "spdx")
@@ -128,7 +134,7 @@ def scan_file(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m lib_fingerprint.core",
+        prog="python -m lib_fingerprint",
         description="Detect statically linked libraries and their versions in files.",
     )
     parser.add_argument("files", nargs="+", help="files to scan")
@@ -175,7 +181,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     disabled = list(args.disable)
     if args.signatures:
         try:
-            if os.path.getsize(args.signatures) > MAX_SIGNATURE_FILE_BYTES:
+            info = os.stat(args.signatures)
+            # A FIFO or device would block the read forever.
+            if not stat.S_ISREG(info.st_mode):
+                raise ParseError("not a regular file")
+            if info.st_size > MAX_SIGNATURE_FILE_BYTES:
                 raise ParseError(f"the file is larger than {MAX_SIGNATURE_FILE_BYTES} bytes")
             with open(args.signatures, "rb") as handle:
                 custom, file_disabled = parse_signature_file(handle.read(MAX_SIGNATURE_FILE_BYTES + 1))
@@ -184,12 +194,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         signatures = merge_signatures(signatures, custom)
         disabled.extend(file_disabled)
-        notes.append(f"Loaded {len(custom)} custom signature(s) from {args.signatures}.")
+        notes.append(f"Loaded {len(custom)} custom signature(s) from {clip_text(args.signatures, MAX_SHOWN_PATH)}.")
     signatures, unknown = select_signatures(signatures, disabled)
     if unknown:
-        notes.append("Unknown names in the disabled list: " + ", ".join(unknown) + ".")
+        notes.append("Unknown names in the disabled list: " + name_list(unknown) + ".")
     if disabled:
-        notes.append(f"Disabled: {', '.join(disabled)}.")
+        notes.append(f"Disabled: {name_list(disabled)}.")
+    # Every note must fit a report.
+    notes = [clip_text(note, MAX_TEXT_LENGTH) for note in notes]
     status = 0
     combine = args.format in JSON_FORMATS and len(args.files) > 1 and not args.output_dir
     documents: list[str] = []
@@ -199,6 +211,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = scan_file(path, signatures, options, max_bytes=args.max_mib << 20, notes=notes)
         except OSError as exc:
             print(f"error: {path}: {exc.strerror or exc}", file=sys.stderr)
+            status = 1
+            continue
+        except ParseError as exc:
+            print(f"error: {path}: {exc}", file=sys.stderr)
             status = 1
             continue
         text = _RENDER[args.format](report)
@@ -222,14 +238,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _unique_path(directory: str, name: str, written: set[str]) -> str:
-    """``directory/name``, numbered (``stem-2.suffix``...) when an earlier input of this run already used it."""
+    """``directory/name``, numbered (``stem-2.suffix``...) when an earlier input of this run already used it.
+
+    Names that differ only in case count as the same on every system, since
+    the default macOS and Windows file systems do not tell them apart.
+    """
     path = os.path.join(directory, name)
     stem, dot, suffix = name.partition(".")
     number = 2
-    while os.path.normcase(path) in written:
+    while os.path.normcase(path).casefold() in written:
         path = os.path.join(directory, f"{stem}-{number}{dot}{suffix}")
         number += 1
-    written.add(os.path.normcase(path))
+    written.add(os.path.normcase(path).casefold())
     return path
 
 
@@ -240,6 +260,3 @@ def _json_array(documents: Sequence[str]) -> str:
     items = ["  " + document.rstrip("\n").replace("\n", "\n  ") for document in documents]
     return "[\n" + ",\n".join(items) + "\n]\n"
 
-
-if __name__ == "__main__":  # pragma: no cover - exercised through main()
-    sys.exit(main())

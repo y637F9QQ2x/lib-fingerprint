@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["LibFingerprintError", "ParseError", "SignatureError"]
+__all__ = ["LibFingerprintError", "NewerFormatError", "ParseError", "SignatureError"]
 
 
 class LibFingerprintError(Exception):
@@ -15,3 +15,7 @@ class ParseError(LibFingerprintError, ValueError):
 
 class SignatureError(ParseError):
     """A library signature or one of its version patterns is invalid."""
+
+
+class NewerFormatError(ParseError):
+    """A document in a format version newer than this version of the plugin reads (written by a later release)."""

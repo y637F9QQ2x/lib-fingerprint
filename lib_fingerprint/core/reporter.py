@@ -11,12 +11,13 @@ format version 1.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from . import jsonsafe
-from .errors import ParseError
-from .models import CATEGORIES, Hit, LibMatch, Location, Report, ScanStats
+from .errors import NewerFormatError, ParseError
+from .models import CATEGORIES, MAX_MATCHES, Hit, LibMatch, Location, Report, ScanStats
 
 __all__ = [
     "FORMAT",
@@ -36,7 +37,9 @@ __all__ = [
 FORMAT = "lib-fingerprint-report"
 FORMAT_VERSION = 2
 MAX_REPORT_BYTES = 32 << 20
-MAX_MATCHES = 10_000
+#: Unicode categories replaced by ``?``: format characters (bidi controls, zero-width marks) and line/paragraph
+#: separators, which could reorder or hide text in a rendered report.
+_HIDDEN_CATEGORIES = frozenset({"Cf", "Zl", "Zp"})
 
 _GROUPS = (
     ("Libraries", tuple(c for c in CATEGORIES if c not in ("go-module", "rust-crate"))),
@@ -71,6 +74,8 @@ def md_escape(text: str) -> str:
         elif ch in "\r\n\t":
             out.append(" ")
         elif ord(ch) < 0x20 or 0x7F <= ord(ch) < 0xA0:
+            out.append("?")
+        elif ord(ch) > 0x7F and unicodedata.category(ch) in _HIDDEN_CATEGORIES:
             out.append("?")
         else:
             out.append(ch)
@@ -515,7 +520,10 @@ def from_json(text: str | bytes, *, max_bytes: int = MAX_REPORT_BYTES) -> Report
     if document.get("format") != FORMAT:
         raise ParseError(f"report: not a {FORMAT} document")
     version = _field(document, "format_version", int, "report")
-    if not 1 <= version <= FORMAT_VERSION:
+    if version > FORMAT_VERSION:
+        # Written by a later release (for example before a downgrade): not damaged, just not readable here.
+        raise NewerFormatError(f"report: unsupported format_version {version} (newer than {FORMAT_VERSION})")
+    if version < 1:
         raise ParseError(f"report: unsupported format_version {version}")
     matches_raw = _field(document, "matches", list, "report")
     if len(matches_raw) > MAX_MATCHES:

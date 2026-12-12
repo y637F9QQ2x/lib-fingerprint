@@ -11,7 +11,19 @@ restricted to a regex subset whose matching cost stays small:
   only a bounded number of times (at most :data:`MAX_NESTED_REPEAT`), which
   rules out the classic exponential-backtracking shapes such as ``(a+)+``;
 * repeat counts of at most :data:`MAX_REPEAT` and at most
-  :data:`MAX_UNBOUNDED` unbounded repeats (``*``, ``+``, ``{m,}``).
+  :data:`MAX_UNBOUNDED` unbounded repeats (``*``, ``+``, ``{m,}``);
+* at most :data:`MAX_AMBIGUOUS` ambiguous repeat or alternation, so that
+  matching is at most quadratic in the window it runs on.
+
+A repeat is *ambiguous* when the character after its last repetition could
+also start another repetition (``\\d{0,9}\\d``), an alternation when two
+branches can start with the same character (``(?:\\d|\\d)``): the matcher
+then has to try every split. Each ambiguous repeat or alternation counts
+once per repetition of the groups around it, a later repeat (other than an
+optional ``?``) that can take over its characters counts as another one
+(``[0-9a]{0,255}[0-9]{0,255}``), and none may sit inside an unbounded
+repeated group. Look-arounds and assertions are transparent; their own
+contents are checked the same way.
 
 The scanner additionally runs every pattern only on small windows around a
 literal *anchor*, see :func:`literal_prefix` and :func:`literal_runs`.
@@ -21,17 +33,20 @@ from __future__ import annotations
 
 import re
 import string
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from .errors import SignatureError
 
 __all__ = [
+    "MAX_AMBIGUOUS",
     "MAX_GROUPS",
     "MAX_GROUP_DEPTH",
     "MAX_NESTED_REPEAT",
     "MAX_REGEX_LENGTH",
     "MAX_REPEAT",
     "MAX_UNBOUNDED",
+    "ambiguity",
     "anchor_in_regex",
     "check_regex",
     "compile_regex",
@@ -45,11 +60,13 @@ MAX_UNBOUNDED = 8
 MAX_GROUPS = 9
 MAX_GROUP_DEPTH = 8
 MAX_NESTED_REPEAT = 4
+#: Ambiguous repeats and alternations allowed (weighted by the repetitions of the groups around them).
+MAX_AMBIGUOUS = 1
 
 _HEX = frozenset(string.hexdigits)
 _CLASS_ESCAPES = frozenset("dDwWsS")
 _ASSERT_ESCAPES = frozenset("bBAZ")
-_CHAR_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v", "a": "\a"}
+_CHAR_ESCAPES = MappingProxyType({"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v", "a": "\a"})
 _IN_CLASS_LETTERS = frozenset("dDwWsStnrfvab")
 _META = frozenset(".^$*+?{}[]()|")
 _QUANT_RE = re.compile(r"\{(\d{1,4})(,(\d{0,4}))?\}")
@@ -251,7 +268,274 @@ def check_regex(regex: object) -> str:
             i += 1
     if len(frames) != 1:
         raise SignatureError("unbalanced '('")
+    total, unbounded_choice = ambiguity(regex)
+    if unbounded_choice:
+        raise SignatureError(
+            "an ambiguous repeat or alternation (two parts that can match the same text) inside an unbounded "
+            "repeated group makes matching slow"
+        )
+    if total > MAX_AMBIGUOUS:
+        raise SignatureError(
+            f"the regex has {total} ambiguous repeats or alternations (parts that can match the same text, such "
+            f"as \\d*\\d or (?:a|a)); at most {MAX_AMBIGUOUS} is allowed, because each one multiplies the "
+            "matching cost"
+        )
     return regex
+
+
+# --------------------------------------------------------------------------- ambiguity analysis
+
+_ALL = (1 << 256) - 1
+
+
+def _span(low: int, high: int) -> int:
+    """The set of bytes ``low..high`` (inclusive) as a 256-bit int."""
+    return ((1 << (high + 1)) - 1) ^ ((1 << low) - 1)
+
+
+_DIGITS = _span(0x30, 0x39)
+_WORDS = _DIGITS | _span(0x41, 0x5A) | _span(0x61, 0x7A) | (1 << 0x5F)
+_SPACES = _span(0x09, 0x0D) | (1 << 0x20)
+_CLASS_SETS = MappingProxyType(
+    {"d": _DIGITS, "D": _ALL ^ _DIGITS, "w": _WORDS, "W": _ALL ^ _WORDS, "s": _SPACES, "S": _ALL ^ _SPACES}
+)
+_DOT = _ALL ^ (1 << 0x0A)
+
+
+@dataclass(eq=False)
+class _Node:
+    """One item of a parsed regex: a character set, a group, a look-around or an assertion, with its count."""
+
+    kind: str  # "chars", "group", "look" or "assert"
+    chars: int = 0
+    branches: list[list[_Node]] = field(default_factory=list)
+    low: int = 1
+    high: int | None = 1
+    #: Product of the counts of the groups around the item (None: inside an unbounded repeated group).
+    weight: int | None = 1
+
+
+def _class_set(regex: str, i: int) -> tuple[int, int]:
+    """The byte set of the character class at ``regex[i] == '['`` and the index after it.
+
+    Anything unusual gives the set of all bytes (more overlaps, so the
+    analysis only gets stricter).
+    """
+    end = _class_end(regex, i)
+    j = i + 1
+    negate = j < end - 1 and regex[j] == "^"
+    if negate:
+        j += 1
+    members = 0
+    first = True
+
+    def endpoint(k: int) -> tuple[int | None, int]:
+        ch = regex[k]
+        if ch == "\\":
+            esc = regex[k + 1]
+            if esc == "x":
+                return int(regex[k + 2 : k + 4], 16), k + 4
+            if esc in _CLASS_SETS:
+                return None, k + 2
+            if esc == "b":
+                return 0x08, k + 2
+            if esc in _CHAR_ESCAPES:
+                return ord(_CHAR_ESCAPES[esc]), k + 2
+            return ord(esc), k + 2
+        return ord(ch), k + 1
+
+    while j < end - 1:
+        if regex[j] == "\\" and regex[j + 1] in _CLASS_SETS:
+            members |= _CLASS_SETS[regex[j + 1]]
+            j += 2
+            first = False
+            continue
+        if first and regex[j] == "]":
+            code: int | None = 0x5D
+            j += 1
+        else:
+            code, j = endpoint(j)
+        first = False
+        if code is None:
+            return _ALL, end
+        if j < end - 2 and regex[j] == "-":  # a range (a '-' just before the closing ']' is literal)
+            other, j = endpoint(j + 1)
+            if other is None or other < code:
+                return _ALL, end
+            members |= _span(code, other)
+            continue
+        members |= 1 << code
+    return (_ALL ^ members if negate else members), end
+
+
+def _parse(regex: str) -> list[list[_Node]]:
+    """The alternatives of ``regex`` (already accepted by the syntax checks) as lists of items."""
+    position = 0
+    size = len(regex)
+
+    def atom() -> _Node:
+        nonlocal position
+        ch = regex[position]
+        if ch == "\\":
+            esc = regex[position + 1]
+            if esc == "x":
+                node = _Node("chars", 1 << int(regex[position + 2 : position + 4], 16))
+                position += 4
+                return node
+            position += 2
+            if esc in _ASSERT_ESCAPES:
+                return _Node("assert")
+            if esc in _CLASS_SETS:
+                return _Node("chars", _CLASS_SETS[esc])
+            if esc in _CHAR_ESCAPES:
+                return _Node("chars", 1 << ord(_CHAR_ESCAPES[esc]))
+            return _Node("chars", 1 << ord(esc))
+        if ch == "[":
+            chars, position = _class_set(regex, position)
+            return _Node("chars", chars)
+        if ch == "(":
+            position, lookaround = _group_open(regex, position)
+            branches = alternatives()
+            position += 1  # the closing ')'
+            return _Node("look" if lookaround else "group", branches=branches)
+        position += 1
+        if ch in "^$":
+            return _Node("assert")
+        if ch == ".":
+            return _Node("chars", _DOT)
+        return _Node("chars", 1 << ord(ch))
+
+    def alternatives() -> list[list[_Node]]:
+        nonlocal position
+        branches: list[list[_Node]] = [[]]
+        while position < size and regex[position] != ")":
+            if regex[position] == "|":
+                branches.append([])
+                position += 1
+                continue
+            node = atom()
+            if position < size and regex[position] in "*+?{":
+                node.low, node.high, position = _quantifier(regex, position)
+                if position < size and regex[position] == "?":
+                    position += 1  # lazy: the same choices in another order
+            branches[-1].append(node)
+        return branches
+
+    return alternatives()
+
+
+def _nullable(node: _Node) -> bool:
+    if node.low == 0 or node.kind in ("assert", "look"):
+        return True
+    return node.kind == "group" and any(all(_nullable(item) for item in branch) for branch in node.branches)
+
+
+def _firsts(items: list[_Node]) -> list[tuple[_Node, int]]:
+    """``(item, set)`` for every item, at any depth, that can match the first character of ``items``."""
+    out: list[tuple[_Node, int]] = []
+    for item in items:
+        if item.high == 0:
+            continue
+        if item.kind == "chars":
+            out.append((item, item.chars))
+        elif item.kind == "group":
+            inner = [pair for branch in item.branches for pair in _firsts(branch)]
+            out.append((item, _union(inner)))
+            out.extend(inner)
+        if not _nullable(item):
+            break
+    return out
+
+
+def _union(pairs: list[tuple[_Node, int]]) -> int:
+    result = 0
+    for _node, chars in pairs:
+        result |= chars
+    return result
+
+
+def _repeats(node: _Node) -> bool:
+    """True for a repeat that can take a varying number of characters, other than an optional ``?``."""
+    return node.high is None or node.high - node.low > 1
+
+
+def _times(weight: int | None, high: int | None) -> int | None:
+    return None if weight is None or high is None else weight * high
+
+
+def ambiguity(regex: str) -> tuple[int, bool]:
+    """``(weighted count of ambiguous repeats and alternations, whether one is inside an unbounded group)``.
+
+    ``regex`` must already pass the syntax checks of :func:`check_regex`.
+    """
+    top = _Node("group", branches=_parse(regex))
+    counted: dict[int, int] = {}
+    unbounded = False
+
+    def count(node: _Node, weight: int | None) -> None:
+        nonlocal unbounded
+        if weight is None:
+            unbounded = True
+        else:
+            counted[id(node)] = max(counted.get(id(node), 0), weight)
+
+    def assign(items: list[_Node], weight: int | None) -> None:
+        for item in items:
+            item.weight = weight
+            for branch in item.branches:
+                assign(branch, weight if item.kind == "look" else _times(weight, item.high))
+
+    def walk(items: list[_Node], follow_end: list[tuple[_Node, int]]) -> None:
+        follow = follow_end
+        for item in reversed(items):
+            check(item, follow)
+            follow = _firsts([item]) + (follow if _nullable(item) else [])
+
+    def check(item: _Node, follow: list[tuple[_Node, int]]) -> None:
+        if item.kind == "look":
+            for branch in item.branches:
+                walk(branch, [])
+            alternation(item, [], item.weight)
+            return
+        if item.kind == "assert" or item.high == 0:
+            return
+        after = _union(follow)
+        atom_first = item.chars if item.kind == "chars" else _union(_firsts([item])) if item.branches else 0
+        if item.high is None or item.high > item.low:
+            starts = atom_first | (after if item.kind == "group" and _nullable_atom(item) else 0)
+            if starts & after:
+                count(item, item.weight)
+                for other, chars in follow:
+                    if other is not item and _repeats(other) and chars & atom_first:
+                        count(other, other.weight)
+        if item.kind == "group":
+            again = _firsts([item]) if item.high is None or item.high > 1 else []
+            end = again + follow
+            alternation(item, end, _times(item.weight, item.high))
+            for branch in item.branches:
+                walk(branch, end)
+
+    def alternation(item: _Node, end: list[tuple[_Node, int]], weight: int | None) -> None:
+        if len(item.branches) < 2:
+            return
+        seen = 0
+        for branch in item.branches:
+            predict = _union(_firsts(branch))
+            if all(_nullable(node) for node in branch):
+                predict |= _union(end)
+            if predict & seen:
+                count(item, weight)
+                return
+            seen |= predict
+
+    assign([top], 1)
+    walk([top], [])
+    return sum(counted.values()), unbounded
+
+
+def _nullable_atom(node: _Node) -> bool:
+    """True when one repetition of the group ``node`` can match the empty string."""
+    return any(all(_nullable(item) for item in branch) for branch in node.branches)
 
 
 def compile_regex(regex: object) -> re.Pattern[bytes]:

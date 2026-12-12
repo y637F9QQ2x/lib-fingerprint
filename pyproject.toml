@@ -1,12 +1,15 @@
+# Library Fingerprint is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
 
-# Used by `python -m pytest --cov=lib_fingerprint/core` when pytest-cov is installed (optional).
 [tool.coverage.run]
 source = ["lib_fingerprint/core"]
 branch = true
 
 [tool.coverage.report]
+include = ["lib_fingerprint/core/*"]
 fail_under = 90
 show_missing = true

@@ -7,6 +7,11 @@ names of its public functions (for binaries that keep symbols), directory
 names of its source tree in ``__FILE__`` paths and, for some libraries,
 well-known lookup tables (see :mod:`.constants`).
 
+The signatures were written for this plugin; they are not taken from the
+signature database of any other tool. They quote only short identifying
+texts and names that belong to the libraries' projects, so that those
+libraries can be recognized (see ``PROVENANCE.md`` next to this module).
+
 Constants such as the AES S-box or the CRC-32 table are shared by many
 implementations, so they only add confidence; they never identify a library
 on their own unless :attr:`~.scanner.ScanOptions.constants_alone` is set (and
@@ -22,7 +27,6 @@ from .constants import (
     AES_INV_SBOX,
     AES_SBOX,
     AES_TE0,
-    BZIP2_RAND_NUMS_PREFIX,
     CRC32_MSB_TABLE,
     CRC32_TABLE,
     CRC64_XZ_TABLE,
@@ -137,9 +141,7 @@ _DEFLATE = (
     ("DEFLATE distance code table", DEFLATE_DIST_CODE[:32]),
     ("DEFLATE length code table", DEFLATE_LENGTH_CODE[:32]),
 )
-_BZIP2 = _both("bzip2 CRC-32 table", CRC32_MSB_TABLE, 4, 8) + _both(
-    "bzip2 randomisation table", BZIP2_RAND_NUMS_PREFIX, 4, 8
-)
+_BZIP2 = _both("bzip2 CRC-32 table", CRC32_MSB_TABLE, 4, 8)
 _AES = (("AES S-box", AES_SBOX[:32]), ("AES inverse S-box", AES_INV_SBOX[:32])) + _both(
     "AES T-table Te0", AES_TE0, 4, 8
 )
@@ -207,11 +209,10 @@ SIGNATURES: tuple[LibSignature, ...] = (
          strings=(
              "_ERROR_FORMAT_EXUBERANT_NIBBLE", "_ERROR_FORMAT_PADDING_1", "_ERROR_DICTIONARY_NOT_SET",
              "_ERROR_INVALID_ARGUMENTS",
-             "timedownlifeleftbackcodedatashowonlysitecityopenjustlikefreeworktextyear",
          ),
          # Brotli compiles no version text: BrotliDecoderVersion() returns BROTLI_VERSION, a number.
          numeric_version_symbols=("BrotliDecoderVersion", "BrotliEncoderVersion"), numeric_version_format="brotli",
-         # The Go and Rust ports carry its dictionary.
+         # Go and Rust ports of Brotli.
          ported_by=("github.com/andybalholm/brotli", "brotli", "brotli-decompressor"),
          prefixes=("BrotliDecoder", "BrotliEncoder"), paths=("brotli",), cpe=_cpe("google", "brotli")),
     _sig("liblzma", "compression",

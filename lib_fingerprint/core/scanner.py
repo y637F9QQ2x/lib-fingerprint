@@ -35,18 +35,21 @@ candidates that were not reported are counted in the scan notes.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Sequence
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 
 from .byteio import escape_bytes, plain_text, printable_span
 from .errors import ParseError, SignatureError
 from .extractors import (
+    MAX_GO_MODULES,
     EspAppDesc,
     GoBuildInfo,
     GoHeader,
     GoModule,
-    find_esp_app_descs,
-    find_go_modinfo_sentinels,
+    _find_esp_app_descs,
+    _find_go_modinfo_sentinels,
     find_rust_crates,
     find_rustc_commits,
     find_source_paths,
@@ -63,8 +66,11 @@ from .models import (
     MAX_HITS,
     MAX_LIB_LENGTH,
     MAX_LOCATIONS,
+    MAX_MATCHES,
     MAX_NOTES,
     MAX_TEXT_LENGTH,
+    MAX_URL_TEMPLATE_LENGTH,
+    MAX_VERSION_LENGTH,
     MAX_VERSIONS,
     Hit,
     LibMatch,
@@ -72,13 +78,14 @@ from .models import (
     Location,
     ScanStats,
     VersionPattern,
+    clip_text,
     fill_template,
     normalize_version,
 )
 from .releases import consistent as release_consistent
 from .releases import derive_version
 from .symbols import RUST_STD_CRATES, SymbolMatcher, go_module_path, go_package, name_variants, rust_crate
-from .textindex import RUN_MIN, TextIndex, TextView, needle_words
+from .textindex import RUN_MIN, SCAN_WINDOW, TextIndex, TextView, find_all, needle_words
 
 __all__ = [
     "GO_MODULE_CONFIDENCE",
@@ -129,13 +136,17 @@ MAX_GO_SETTINGS_SHOWN = 32
 MAX_SHOWN_NAMES = 8
 MAX_VERSION_TEXTS = 4096
 MAX_VERSION_TEXT = 128
+#: Distinct Rust crates (name, version, source) recorded at most.
+MAX_CRATES = 4096
+#: Longest package URL a match may carry (what :class:`~.models.LibMatch` accepts).
+MAX_PURL_LENGTH = MAX_URL_TEMPLATE_LENGTH + MAX_VERSION_LENGTH * 3
 #: Confidence of a library whose strings may come from a Go or Rust port is multiplied by this.
 PORT_DEMOTION = 0.5
 _COUNT_CAP = 32
 _PRIMARY = ""
 # Whitespace and NUL trimmed from the context shown for a version match.
 _STRIP = b" \t\r\n\x0b\x0c\x00"
-_SPACE_LABEL = {"": "", "file": "file offset ", "virtual": "address "}
+_SPACE_LABEL = MappingProxyType({"": "", "file": "file offset ", "virtual": "address "})
 # Text a version function returns: a dotted version, optionally followed by a description.
 _DOTTED_TEXT_RE = re.compile(
     r"v?(\d{1,4}(?:\.\d{1,4}){1,3}(?:[-+~][0-9A-Za-z][0-9A-Za-z.+~-]{0,40})?)(?:[ ,(][\x20-\x7e]{0,100})?"
@@ -240,12 +251,41 @@ def _as_bytes(data: object) -> bytes:
 
 
 def _find_all(data: bytes, needle: bytes, cap: int) -> list[int]:
-    found = []
-    position = data.find(needle)
-    while position >= 0 and len(found) < cap:
-        found.append(position)
-        position = data.find(needle, position + 1)
-    return found
+    """Offsets of up to ``cap`` occurrences of ``needle`` (searched window by window, see :mod:`.textindex`)."""
+    return find_all(data, needle, cap)
+
+
+def _window_matches(regex: re.Pattern[bytes], haystack: bytes, low: int, high: int) -> Iterator[re.Match[bytes]]:
+    """The non-empty matches of ``regex.finditer(haystack, low, high)``, from calls of bounded size.
+
+    Overlapping anchor windows are merged, so dense anchors can make one
+    window span a whole region. It is searched in pieces of
+    :data:`~.textindex.SCAN_WINDOW` start positions: each call also sees
+    :data:`MAX_MATCH_EXTEND` bytes past its piece (never past ``high``) and
+    keeps the matches that start in the piece, and the next piece starts
+    where the last of them ended. That is exactly one call over the window
+    as long as no match (or failed attempt) needs more than
+    :data:`MAX_MATCH_EXTEND` bytes; a longer match is cut at the end of its
+    call.
+    """
+    position = low
+    while position < high:
+        piece_high = min(high, position + SCAN_WINDOW)
+        end = piece_high + MAX_MATCH_EXTEND
+        if end >= high:
+            for match in regex.finditer(haystack, position, high):
+                if match.end() > match.start():
+                    yield match
+            return
+        resume = piece_high
+        for match in regex.finditer(haystack, position, end):
+            start = match.start()
+            if start >= piece_high:
+                break
+            resume = max(resume, match.end())
+            if match.end() > start:
+                yield match
+        position = resume
 
 
 def _quote(raw: bytes) -> str:
@@ -258,16 +298,14 @@ def _plural(count: int) -> str:
 
 def _clip(text: str, limit: int) -> str:
     """``text`` shortened to at most ``limit`` characters (marked with ``...``)."""
-    if len(text) <= limit:
-        return text
-    return text[: max(limit - 3, 0)] + "..."
+    return clip_text(text, limit)
 
 
 def _safe_text(text: str, limit: int) -> str:
     return escape_bytes(text.encode("utf-8", "replace"), limit)
 
 
-_ENCODING_NOTE = {"ascii": "", "utf16le": " (UTF-16LE)", "utf16be": " (UTF-16BE)"}
+_ENCODING_NOTE = MappingProxyType({"ascii": "", "utf16le": " (UTF-16LE)", "utf16be": " (UTF-16BE)"})
 
 
 def _hit_encoding(encoding: str) -> str:
@@ -359,25 +397,49 @@ def _details(pairs: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+_HIDDEN_CATEGORIES = frozenset({"Cf", "Zl", "Zp"})
+
+
 def _plain(text: str) -> str:
-    """``text`` unchanged except that control characters become ``?``."""
-    return "".join("?" if ord(ch) < 0x20 or 0x7F <= ord(ch) < 0xA0 else ch for ch in text)
+    """``text`` unchanged except that control characters become ``?``.
+
+    Bidirectional controls, zero-width and other format characters and line
+    or paragraph separators count as control characters: they could reorder
+    or hide text in a report.
+    """
+    return "".join(
+        "?"
+        if ord(ch) < 0x20
+        or 0x7F <= ord(ch) < 0xA0
+        or (ord(ch) > 0x7F and unicodedata.category(ch) in _HIDDEN_CATEGORIES)
+        else ch
+        for ch in text
+    )
 
 
 def _go_purl(path: str, version: str | None) -> str:
+    """Package URL of a Go module, or ``""`` when the path cannot give a valid one."""
     if not path or not all(0x21 <= ord(ch) < 0x7F for ch in path) or len(path) > 200:
         return ""
     template = "pkg:golang/" + "/".join(fill_template("pkg:x/{version}", part)[6:] for part in path.split("/"))
     if version:
         template += "@" + fill_template("pkg:x/{version}", version)[6:]
-    return template
+    # Percent-encoding can triple the length; a match accepts at most MAX_PURL_LENGTH characters.
+    return template if len(template) <= MAX_PURL_LENGTH else ""
 
 
 def _cargo_purl(name: str, version: str | None) -> str:
+    """Package URL of a Rust crate, or ``""`` when it would be too long."""
     purl = "pkg:cargo/" + name
     if version:
         purl += "@" + fill_template("pkg:x/{version}", version)[6:]
-    return purl
+    return purl if len(purl) <= MAX_PURL_LENGTH else ""
+
+
+def _module_name(text: str) -> str:
+    """The match name of a Go module path (escaped and clipped), never blank."""
+    name = _clip(_safe_text(text, 240), MAX_LIB_LENGTH)
+    return name if name.strip() else "(unnamed Go module)"
 
 
 class Scanner:
@@ -529,12 +591,19 @@ class Scanner:
                     store = state.strings[item]
                     if len(store) >= cap:
                         continue
-                    for offset in self._positions(index, buffer, needle, encoding, positions):
+                    offsets = self._positions(index, buffer, needle, encoding, positions)
+                    for offset in offsets:
                         if compiled.terminated[item] and not _terminated(buffer, offset, len(needle), encoding):
                             continue
                         store.setdefault(self._key(space, base + offset), encoding)
                         if len(store) >= cap:
                             break
+                    if compiled.terminated[item] and not store and len(offsets) >= 4 * cap:
+                        # Only the first occurrences are checked for a NUL; a terminated one may lie beyond them.
+                        self._limited.add(
+                            f"{compiled.sig.name}: occurrence limit reached before a NUL-terminated occurrence of "
+                            f"string {item + 1} was found"
+                        )
                 for item, (pattern, regex, anchor) in enumerate(compiled.patterns):
                     if pattern.encodings and encoding not in pattern.encodings:
                         continue
@@ -550,7 +619,9 @@ class Scanner:
                     store_set.add(self._key(space, base + offset))
             if progress is not None and number % 16 == 15:
                 progress((number + 1) / total)
-        self._extract(index, buffer, base, space)
+        if not self._extract(index, buffer, base, space, should_cancel):
+            self._cancelled = True
+            return False
         if progress is not None:
             progress(1.0)
         self._bytes += len(buffer) if new_bytes is None else new_bytes
@@ -629,10 +700,8 @@ class Scanner:
             else:
                 windows.append([low, high])
         for low, high in windows:
-            for match in regex.finditer(haystack, low, high):
+            for match in _window_matches(regex, haystack, low, high):
                 start = match.start()
-                if match.end() <= start:
-                    continue
                 if match.end() >= high and high < size:
                     longer = regex.match(haystack, start, min(size, start + MAX_MATCH_EXTEND))
                     if longer is not None:
@@ -651,19 +720,42 @@ class Scanner:
                 if len(store) >= cap:
                     return
 
-    def _extract(self, index: TextIndex, buffer: bytes, base: int, space: str | None) -> None:
+    def _extract(
+        self,
+        index: TextIndex,
+        buffer: bytes,
+        base: int,
+        space: str | None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Run the structured extractors; ``False`` when ``should_cancel()`` stopped them.
+
+        On a buffer larger than :data:`~.textindex.SCAN_WINDOW` (where the
+        extractors take noticeable time) ``should_cancel()`` is checked
+        between them; a small buffer is finished without asking.
+        """
+        def cancelled() -> bool:
+            return should_cancel is not None and len(buffer) > SCAN_WINDOW and bool(should_cancel())
+
         text = index.ascii
         options = self._options
         if options.go_buildinfo:
             found = scan_go(buffer, base)
+            if found.truncated:
+                self._limited.add("Go build info: magic occurrence limit reached")
             for info in found.infos:
                 self._go.setdefault(self._key(space, info.offset), info)
             for offset, header in found.pointer_headers:
                 self._go_pointer.setdefault(self._key(space, offset), header)
             self._go_rejected.update(self._key(space, offset) for offset in found.rejected)
-            for info in find_go_modinfo_sentinels(buffer, base):
+            infos, truncated = _find_go_modinfo_sentinels(buffer, base)
+            if truncated:
+                self._limited.add("Go module information: sentinel limit reached")
+            for info in infos:
                 self._go_modinfo.setdefault(self._key(space, info.offset), info)
         if options.rust_crates:
+            if cancelled():
+                return False
             crates, truncated = find_rust_crates(text.text)
             if truncated:
                 self._limited.add("Rust crate paths: match limit reached")
@@ -673,6 +765,9 @@ class Scanner:
                 ident = (crate.name, crate.version, crate.source)
                 entry = self._crates.get(ident)
                 if entry is None:
+                    if len(self._crates) >= MAX_CRATES:
+                        self._limited.add(f"Rust crate paths: only the first {MAX_CRATES} distinct crates are reported")
+                        continue
                     self._crates[ident] = [key, crate.length, crate.path_text, seen, crate.revision, crate.count]
                 else:
                     _merge_occurrences(entry, key, crate.length, crate.path_text, seen, crate.count)
@@ -685,6 +780,8 @@ class Scanner:
                 else:
                     _merge_occurrences(entry, key, commit.length, entry[2], seen, commit.count)
         if options.source_paths and self._path_names:
+            if cancelled():
+                return False
             paths, truncated = find_source_paths(text.text, self._path_names)
             if truncated:
                 self._limited.add("source paths: match limit reached")
@@ -695,8 +792,14 @@ class Scanner:
                     if len(store) < options.max_version_hits:
                         store.setdefault(key, (found_path.length, found_path.version, found_path.text))
         if self._want_esp:
-            for desc in find_esp_app_descs(buffer, base):
+            if cancelled():
+                return False
+            descs, truncated = _find_esp_app_descs(buffer, base)
+            if truncated:
+                self._limited.add("ESP-IDF application descriptors: magic occurrence limit reached")
+            for desc in descs:
                 self._esp.setdefault(self._key(space, desc.offset), desc)
+        return True
 
     def add_symbols(self, symbols: Iterable[tuple[int, Sequence[str]]], *, space: str | None = "virtual") -> int:
         """Match symbols ``(address, names)`` (several names of one symbol, such as raw and full name).
@@ -929,7 +1032,14 @@ class Scanner:
             elif seen:
                 weak_names.append(compiled.sig.name)
         candidates = self._apply_supersedes(candidates, notes)
-        modules = self._module_matches(infos) + self._crate_matches()
+        go_modules, go_skipped = self._module_matches(infos)
+        crates, crates_skipped = self._crate_matches()
+        modules = go_modules + crates
+        if go_skipped + crates_skipped:
+            self._limited.add(
+                f"{go_skipped + crates_skipped} Go module / Rust crate entries could not be reported "
+                "(invalid name or identifier)"
+            )
         candidates = self._apply_ports(candidates, modules, infos, notes)
         libraries, constant_notes, explained = self._attribute_constants(candidates)
         weak_names = [name for name in weak_names if not self._only_explained_constants(name, explained)]
@@ -969,6 +1079,10 @@ class Scanner:
             )
         rank = {"go-module": 1, "rust-crate": 2}
         found.sort(key=lambda m: (rank.get(m.category, 0), -m.confidence, m.lib.casefold(), m.lib, m.version or ""))
+        if len(found) > MAX_MATCHES:
+            # A stored report must load again, and a report holds at most MAX_MATCHES matches.
+            self._limited.add(f"matches: only the first {MAX_MATCHES} of {len(found)} are reported")
+            found = found[:MAX_MATCHES]
         return tuple(found), tuple(_clip(note, MAX_TEXT_LENGTH) for note in notes)
 
     def _apply_ports(
@@ -1351,10 +1465,13 @@ class Scanner:
             )
         return out, notes, explained
 
-    def _module_matches(self, infos: list[tuple[Key, GoBuildInfo]]) -> list[LibMatch]:
-        out = _go_module_matches(infos)
+    def _module_matches(self, infos: list[tuple[Key, GoBuildInfo]]) -> tuple[list[LibMatch], int]:
+        """Go modules (from build information, else from symbols) and how many could not be reported."""
+        out, skipped, capped = _go_module_matches(infos)
+        if capped:
+            self._limited.add(f"Go modules: only the first {MAX_GO_MODULES} distinct modules are reported")
         if out or not self._go_packages:
-            return out
+            return out, skipped
         for module, (key, name, count, packages) in sorted(self._go_packages.items()):
             evidence = _Evidence()
             evidence.add(
@@ -1362,27 +1479,31 @@ class Scanner:
                 f"{_safe_text(name, 160)} at ",
                 key,
             )
-            lib = _clip(_safe_text(module, 240), MAX_LIB_LENGTH)
-            out.append(
-                LibMatch(
-                    lib=lib,
-                    version=None,
-                    confidence=GO_PACKAGE_CONFIDENCE,
-                    evidence=tuple(evidence.lines),
-                    category="go-module",
-                    hits=(self._hit("symbol", key, 0, name),),
-                    details=_details(
-                        [("role", "package seen in symbols"), ("symbols", str(count))]
-                        + [("package", _safe_text(p, 200)) for p in sorted(packages)[:16]]
-                    ),
-                    locations=tuple(evidence.locations),
-                    purl=_go_purl(module, None),
+            try:
+                out.append(
+                    LibMatch(
+                        lib=_module_name(module),
+                        version=None,
+                        confidence=GO_PACKAGE_CONFIDENCE,
+                        evidence=tuple(evidence.lines),
+                        category="go-module",
+                        hits=(self._hit("symbol", key, 0, name),),
+                        details=_details(
+                            [("role", "package seen in symbols"), ("symbols", str(count))]
+                            + [("package", _safe_text(p, 200)) for p in sorted(packages)[:16]]
+                        ),
+                        locations=tuple(evidence.locations),
+                        purl=_go_purl(module, None),
+                    )
                 )
-            )
-        return out
+            except ParseError:  # never lose the whole scan to one entry taken from the binary
+                skipped += 1
+        return out, skipped
 
-    def _crate_matches(self) -> list[LibMatch]:
+    def _crate_matches(self) -> tuple[list[LibMatch], int]:
+        """Rust crates (from source paths and symbols) and how many could not be reported."""
         out = []
+        skipped = 0
         named = set()
         for (name, version, source), entry in sorted(
             self._crates.items(), key=lambda item: (item[0][0], item[0][1] or "", item[0][2])
@@ -1405,39 +1526,45 @@ class Scanner:
             symbol_entry = self._rust_symbols.get(name.replace("-", "_"))
             if symbol_entry is not None:
                 evidence.add(f"{symbol_entry[2]} mangled symbol(s) of the crate, first at ", symbol_entry[0])
-            out.append(
-                LibMatch(
-                    lib=name,
-                    version=version,
-                    confidence=RUST_CRATE_CONFIDENCE,
-                    evidence=tuple(evidence.lines),
-                    versions=(version,) if version else (),
-                    category="rust-crate",
-                    hits=(self._hit("path", key, length, path_text),),
-                    details=_details(details),
-                    locations=tuple(evidence.locations),
-                    purl=_cargo_purl(name, version),
+            try:
+                out.append(
+                    LibMatch(
+                        lib=name,
+                        version=version,
+                        confidence=RUST_CRATE_CONFIDENCE,
+                        evidence=tuple(evidence.lines),
+                        versions=(version,) if version else (),
+                        category="rust-crate",
+                        hits=(self._hit("path", key, length, path_text),),
+                        details=_details(details),
+                        locations=tuple(evidence.locations),
+                        purl=_cargo_purl(name, version),
+                    )
                 )
-            )
+            except ParseError:  # never lose the whole scan to one entry taken from the binary
+                skipped += 1
         for crate, (key, name, count) in sorted(self._rust_symbols.items()):
             if crate in named:
                 continue
             evidence = _Evidence()
             evidence.add(f"{count} mangled symbol(s) of crate {crate}, first {_safe_text(name, 160)} at ", key)
-            out.append(
-                LibMatch(
-                    lib=crate,
-                    version=None,
-                    confidence=RUST_SYMBOL_CONFIDENCE,
-                    evidence=tuple(evidence.lines),
-                    category="rust-crate",
-                    hits=(self._hit("symbol", key, 0, name),),
-                    details=(("source", "symbols"), ("symbols", str(count))),
-                    locations=tuple(evidence.locations),
-                    purl=_cargo_purl(crate, None),
+            try:
+                out.append(
+                    LibMatch(
+                        lib=crate,
+                        version=None,
+                        confidence=RUST_SYMBOL_CONFIDENCE,
+                        evidence=tuple(evidence.lines),
+                        category="rust-crate",
+                        hits=(self._hit("symbol", key, 0, name),),
+                        details=(("source", "symbols"), ("symbols", str(count))),
+                        locations=tuple(evidence.locations),
+                        purl=_cargo_purl(crate, None),
+                    )
                 )
-            )
-        return out
+            except ParseError:  # never lose the whole scan to one entry taken from the binary
+                skipped += 1
+        return out, skipped
 
 
 def _merge_occurrences(entry: list, key: Key, length: int, text: str, seen: set[Key], count: int) -> None:
@@ -1519,15 +1646,26 @@ def _choose_version(hits: list[tuple]) -> tuple[str | None, tuple[str, ...]]:
     return best, ordered
 
 
-def _go_module_matches(infos: list[tuple[Key, GoBuildInfo]]) -> list[LibMatch]:
+def _go_module_matches(infos: list[tuple[Key, GoBuildInfo]]) -> tuple[list[LibMatch], int, bool]:
+    """Go module matches, how many entries could not be reported and whether the module cap was reached.
+
+    At most :data:`~.extractors.MAX_GO_MODULES` distinct ``(path, version)``
+    entries are reported.
+    """
     seen: dict[tuple[str, str | None], tuple[Key, GoBuildInfo, GoModule]] = {}
+    capped = False
     for key, info in infos:
         modules = ([info.main] if info.main is not None else []) + list(info.deps)
         for module in modules:
             ident = (module.path, module.version)
-            if ident not in seen:
-                seen[ident] = (key, info, module)
+            if ident in seen:
+                continue
+            if len(seen) >= MAX_GO_MODULES:
+                capped = True
+                continue
+            seen[ident] = (key, info, module)
     out = []
+    skipped = 0
     for (path, version), (key, info, module) in seen.items():
         role = "main module" if module.kind == "main" else "dependency"
         shown_version = _safe_text(module.raw_version, 64) or "(no version)"
@@ -1540,28 +1678,30 @@ def _go_module_matches(infos: list[tuple[Key, GoBuildInfo]]) -> list[LibMatch]:
         if checksum:
             after += f" checksum {_safe_text(checksum, 80)}"
         evidence.add(f"{role} {_safe_text(path, 200)} {shown_version} in {where} at ", key, after)
-        name = _clip(_safe_text(path, 240), MAX_LIB_LENGTH) or "(unnamed Go module)"
         details = [("role", role)]
         if module.replaced_by:
             details.append(("replaced by", _safe_text(module.replaced_by, 400)))
         if checksum:
             details.append(("checksum", _safe_text(checksum, 200)))
         details.append(("source", info.source))
-        out.append(
-            LibMatch(
-                lib=name,
-                version=version,
-                confidence=GO_MODULE_CONFIDENCE,
-                evidence=tuple(evidence.lines),
-                versions=(version,) if version else (),
-                category="go-module",
-                hits=(Hit("buildinfo", key[1], info.length, evidence.lines[0], key[0]),),
-                details=_details(details),
-                locations=tuple(evidence.locations),
-                purl=_go_purl(path, version),
+        try:
+            out.append(
+                LibMatch(
+                    lib=_module_name(path),
+                    version=version,
+                    confidence=GO_MODULE_CONFIDENCE,
+                    evidence=tuple(evidence.lines),
+                    versions=(version,) if version else (),
+                    category="go-module",
+                    hits=(Hit("buildinfo", key[1], info.length, evidence.lines[0], key[0]),),
+                    details=_details(details),
+                    locations=tuple(evidence.locations),
+                    purl=_go_purl(path, version),
+                )
             )
-        )
-    return out
+        except ParseError:  # never lose the whole scan to one entry taken from the binary
+            skipped += 1
+    return out, skipped, capped
 
 
 def scan(data: bytes, sigs: Iterable[LibSignature], options: ScanOptions | None = None) -> list[LibMatch]:

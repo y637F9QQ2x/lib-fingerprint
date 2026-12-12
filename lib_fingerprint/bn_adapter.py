@@ -19,18 +19,19 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 import binaryninja as bn
 
 from .core import __version__
 from .core.config import SETTINGS, RunConfig, config_from_values, settings_summary
-from .core.errors import ParseError
-from .core.models import LibMatch, LibSignature, Report
-from .core.reporter import from_json, to_json
+from .core.errors import NewerFormatError, ParseError
+from .core.models import MAX_NOTES, MAX_TEXT_LENGTH, LibMatch, LibSignature, Report, clip_text, name_list
+from .core.reporter import MAX_REPORT_BYTES, from_json, to_json
 from .core.scanner import Scanner
 from .core.sigfile import MAX_SIGNATURE_FILE_BYTES, parse_signature_file, signature_digest
 from .core.signatures import SIGNATURES, merge_signatures, select_signatures
@@ -100,6 +101,11 @@ MAX_VERSION_TEXT = 128
 MAX_STRUCT_POINTERS = 4
 #: Instructions of a numeric version function whose constants are read.
 MAX_VERSION_INSTRUCTIONS = 64
+#: Characters of a custom signature path, and of the reason it failed, shown in a note.
+MAX_SHOWN_PATH = 240
+MAX_SHOWN_REASON = 400
+#: Hits kept per match when a report is too large to store whole.
+MAX_STORED_HITS = 64
 _GETTERS = {"number": "get_double", "boolean": "get_bool", "string": "get_string", "array": "get_string_list"}
 # Symbols defined by the binary itself; imports name dynamically linked code, not static libraries.
 _DEFINED_SYMBOL_TYPES = frozenset({"FunctionSymbol", "DataSymbol", "LibraryFunctionSymbol"})
@@ -132,34 +138,53 @@ class SignatureSet:
     failed: bool = False
 
 
+def read_signature_file(path: str) -> bytes:
+    """The bytes of the signature file at ``path`` (``OSError`` or :class:`ParseError` when unusable).
+
+    Only a regular file is read: a FIFO or device would block the reading
+    thread forever.
+    """
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ParseError("not a regular file")
+    if info.st_size > MAX_SIGNATURE_FILE_BYTES:
+        raise ParseError(f"the file is larger than {MAX_SIGNATURE_FILE_BYTES} bytes")
+    with open(path, "rb") as handle:
+        return handle.read(MAX_SIGNATURE_FILE_BYTES + 1)
+
+
 def load_signatures(path: str, disabled: tuple[str, ...] | list[str] = ()) -> SignatureSet:
-    """Built-in signatures, plus the custom signature file at ``path``, minus ``disabled`` ones."""
+    """Built-in signatures, plus the custom signature file at ``path``, minus ``disabled`` ones.
+
+    Every note fits a report (long paths and lists are shortened).
+    """
     signatures: tuple[LibSignature, ...] = SIGNATURES
     notes: list[str] = []
     failed = False
     names = list(disabled)
+    shown_path = clip_text(path, MAX_SHOWN_PATH)
     if path:
         try:
-            if os.path.getsize(path) > MAX_SIGNATURE_FILE_BYTES:
-                raise ParseError(f"the file is larger than {MAX_SIGNATURE_FILE_BYTES} bytes")
-            with open(path, "rb") as handle:
-                raw = handle.read(MAX_SIGNATURE_FILE_BYTES + 1)
-            custom, file_disabled = parse_signature_file(raw)
+            custom, file_disabled = parse_signature_file(read_signature_file(path))
             signatures = merge_signatures(SIGNATURES, custom)
         except (OSError, ParseError) as exc:
             failed = True
-            notes.append(f"Custom signatures from {path} were NOT loaded ({exc}); only the built-in signatures were used.")
+            reason = clip_text(str(exc), MAX_SHOWN_REASON)
+            notes.append(
+                f"Custom signatures from {shown_path} were NOT loaded ({reason}); "
+                "only the built-in signatures were used."
+            )
         else:
             names.extend(file_disabled)
-            notes.append(f"Loaded {len(custom)} custom signature(s) from {path}.")
+            notes.append(f"Loaded {len(custom)} custom signature(s) from {shown_path}.")
     if names:
         signatures, unknown = select_signatures(signatures, names)
         used = [name for name in names if name not in unknown]
         if used:
-            notes.append("Disabled signatures: " + ", ".join(used) + ".")
+            notes.append("Disabled signatures: " + name_list(used) + ".")
         if unknown:
-            notes.append("These disabled entries match no signature: " + ", ".join(unknown) + ".")
-    return SignatureSet(signatures, tuple(notes), failed)
+            notes.append("These disabled entries match no signature: " + name_list(unknown) + ".")
+    return SignatureSet(signatures, tuple(clip_text(note, MAX_TEXT_LENGTH) for note in notes), failed)
 
 
 def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -257,15 +282,21 @@ def iter_chunks(
 ) -> Iterator[tuple[int, bytes, int]]:
     """Yield ``(address, data, new_bytes)`` chunks of ``ranges``, consuming ``budget`` bytes.
 
-    Consecutive chunks of one range overlap by ``overlap`` bytes; only the
-    bytes not read before (``new_bytes``) are charged to the budget. Holes
-    the view cannot read are skipped.
+    Consecutive chunks of one range overlap by ``overlap`` bytes; the bytes
+    of a requested chunk not requested before are charged to the budget, and
+    ``new_bytes`` counts the bytes of ``data`` not yielded before (never more
+    than ``len(data)``). Holes the view cannot read are skipped: a read that
+    stops early (Binary Ninja stops at the first unreadable address) yields
+    what it got and continues at the next readable address
+    (``get_next_valid_offset`` when the view has it), so the data behind a
+    hole in the same chunk is still scanned.
     """
     if chunk_size <= overlap:
         raise ValueError("chunk_size must be larger than overlap")
     for start, end in ranges:
         position = start
-        seen_until = start
+        seen_until = start  # requested (and charged) up to here
+        read_until = start  # yielded up to here
         while position < end:
             if budget.remaining <= 0:
                 budget.truncated = True
@@ -273,14 +304,33 @@ def iter_chunks(
             already = max(0, seen_until - position)
             size = min(chunk_size, end - position, budget.remaining + already)
             data = view.read(position, size)  # type: ignore[attr-defined]
-            fresh = max(0, position + size - seen_until)
-            budget.remaining -= fresh
-            seen_until = position + size
-            if data:
+            got = len(data) if data else 0
+            budget.remaining -= max(0, position + size - seen_until)
+            seen_until = max(seen_until, position + size)
+            if got:
+                fresh = max(0, position + got - max(read_until, position))
+                read_until = max(read_until, position + got)
                 yield position, bytes(data), fresh
+            if 0 < got < size:
+                # A hole: continue at the next readable address, without an overlap across it.
+                position = _next_readable(view, position + got, position + size)
+                continue
             if seen_until >= end:
                 break
             position = max(seen_until - overlap, position + 1)
+
+
+def _next_readable(view: object, address: int, fallback: int) -> int:
+    """The next readable address after the unreadable ``address`` (``fallback`` when the view cannot tell)."""
+    getter = getattr(view, "get_next_valid_offset", None)
+    if callable(getter):
+        try:
+            found = getter(address)
+        except Exception:  # host API failure: skip the rest of the requested chunk
+            found = None
+        if type(found) is int and found > address:
+            return found
+    return fallback
 
 
 def view_name(bv: object) -> str:
@@ -587,7 +637,8 @@ def _run(
         matches=tuple(scanner.results()),
         source=source,
         address_space=plan.address_space,
-        notes=tuple(report_notes[-64:]),
+        # Notes come from settings and files the user chose: shorten them so they always fit a report.
+        notes=tuple(clip_text(note, MAX_TEXT_LENGTH) for note in report_notes[-MAX_NOTES:]),
         stats=stats,
         scope=scope,
         sha256=sha256,
@@ -707,16 +758,50 @@ def _remember(bv: object, key: str, present: bool) -> None:
     _PRESENT[_cache_key(bv, key)] = present
 
 
-def store_report(bv: object, report: Report, persist: bool = True, key: str = METADATA_KEY) -> None:
+def _storable_json(report: Report) -> str | None:
+    """JSON of ``report`` that :func:`load_report` accepts again, or ``None`` when there is none.
+
+    A report larger than the loader's limit is stored with at most
+    :data:`MAX_STORED_HITS` hits per match (evidence lines and their
+    locations are kept) and a note saying so.
+    """
+    text = to_json(report)
+    if len(text) <= MAX_REPORT_BYTES:
+        return text
+    note = (
+        f"The report was too large to store whole; at most {MAX_STORED_HITS} evidence locations per library "
+        "were kept (the evidence lines are complete)."
+    )
+    smaller = replace(
+        report,
+        matches=tuple(replace(match, hits=match.hits[:MAX_STORED_HITS]) for match in report.matches),
+        notes=(tuple(report.notes) + (note,))[-MAX_NOTES:],
+    )
+    text = to_json(smaller)
+    return text if len(text) <= MAX_REPORT_BYTES else None
+
+
+def store_report(bv: object, report: Report, persist: bool = True, key: str = METADATA_KEY) -> bool:
     """Save ``report`` as view metadata (kept for the session only when ``persist`` is false).
 
     A small info entry (``key`` + :data:`INFO_SUFFIX`: creation time and
     scope) is stored with it, so that menus can check for a report cheaply.
+    Whatever is stored loads again: a report too large for
+    :func:`load_report` is stored with fewer evidence locations, or not at
+    all (with a warning in the log). Returns whether the report was stored.
     """
+    text = _storable_json(report)
+    if text is None:
+        bn.log_warn(
+            f"[Library Fingerprint] the report is larger than {MAX_REPORT_BYTES >> 20} MiB even with fewer evidence "
+            "locations, so it was not stored (the commands that use the last report will not find it)"
+        )
+        return False
     # The third positional argument is ``isAuto`` in older APIs and a legacy
     # bool ``flags`` in newer ones; True means "do not save to the database".
-    bv.store_metadata(key, to_json(report), not persist)  # type: ignore[attr-defined]
+    bv.store_metadata(key, text, not persist)  # type: ignore[attr-defined]
     bv.store_metadata(key + INFO_SUFFIX, f"{report.created}\t{report.scope}", not persist)  # type: ignore[attr-defined]
+    return True
 
 
 def report_info(bv: object, key: str = METADATA_KEY) -> tuple[str, str] | None:
@@ -758,7 +843,10 @@ def load_report(bv: object, key: str = METADATA_KEY) -> tuple[Report | None, str
     if not isinstance(raw, str):
         return None, f"the stored report has an unexpected type ({type(raw).__name__})"
     try:
-        return from_json(raw), None
+        # The same limit store_report keeps to, so whatever it stored loads again.
+        return from_json(raw, max_bytes=MAX_REPORT_BYTES), None
+    except NewerFormatError as exc:
+        return None, f"the stored report was written by a newer version of Library Fingerprint ({exc})"
     except ParseError as exc:
         return None, f"the stored report is damaged: {exc}"
 
@@ -896,7 +984,8 @@ def tag_report(
     With ``tag_functions`` the functions that reference an evidence location
     get one tag per library. Go module entries are not tagged one by one
     (they all point at the build information, which the Go runtime entry
-    already tags).
+    already tags). Once ``limit`` tags were added, the remaining locations
+    are counted as ``skipped`` without looking up their existing tags.
     """
     if bv.get_tag_type(TAG_TYPE_NAME) is None:  # type: ignore[attr-defined]
         bv.create_tag_type(TAG_TYPE_NAME, TAG_TYPE_ICON)  # type: ignore[attr-defined]
@@ -925,12 +1014,12 @@ def tag_report(
                 # function tagging later still tags the functions.
                 if hit.kind != "symbol" and len(referenced) < MAX_REFERENCED:
                     referenced.append((address, match, hit.kind))
+                if added >= limit:  # checked first: no host lookups once the limit is reached
+                    skipped += 1
+                    continue
                 text = _tag_text(match, hit.kind, hit.text)
                 if text in _existing_texts(bv, address):
                     duplicates += 1
-                    continue
-                if added >= limit:
-                    skipped += 1
                     continue
                 bv.add_tag(address, TAG_TYPE_NAME, text, True)  # type: ignore[attr-defined]
                 added += 1
@@ -945,13 +1034,13 @@ def tag_report(
                     if (start, match.lib) in tagged:
                         continue
                     tagged.add((start, match.lib))
+                    if added >= limit:  # checked first: no host lookups once the limit is reached
+                        skipped += 1
+                        continue
                     name = match.lib + (" " + match.version if match.version else "")
                     text = f"{name}: function references {kind} evidence at {address:#x}"
                     if any(item.startswith(f"{name}: function references") for item in _existing_texts(bv, start)):
                         duplicates += 1
-                        continue
-                    if added >= limit:
-                        skipped += 1
                         continue
                     bv.add_tag(start, TAG_TYPE_NAME, text, True)  # type: ignore[attr-defined]
                     added += 1

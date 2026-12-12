@@ -247,3 +247,23 @@ def test_from_json_rejects_bad_new_report_fields(changes, message):
 def test_legend_explains_confidence_and_weak_versions():
     assert "Confidence (0-1)" in reporter.LEGEND and "weak version" in reporter.LEGEND
     assert "(0.95)" in reporter.LEGEND and "(0.90)" in reporter.LEGEND and "(0.70)" in reporter.LEGEND
+
+
+def test_md_escape_hides_bidi_zero_width_and_separator_characters():
+    assert reporter.md_escape("a\u2066b\u2028c") == "a?b?c"
+    assert reporter.md_escape("x\u202ey\u200bz\u2029") == "x?y?z?"
+    assert reporter.md_escape("caf\u00e9 \u4e2d\u6587") == "caf\u00e9 \u4e2d\u6587"  # ordinary text is kept
+    match = LibMatch("lib", None, 0.5, ("e",), details=(("build vcs.revision", "abc\u202edef"),))
+    assert "abc?def" in to_markdown(Report(matches=(match,)))
+
+
+def test_a_newer_format_version_raises_its_own_parse_error():
+    from lib_fingerprint.core.errors import NewerFormatError
+
+    newer = json.dumps({"format": reporter.FORMAT, "format_version": reporter.FORMAT_VERSION + 1, "matches": []})
+    with pytest.raises(NewerFormatError, match="newer than"):
+        from_json(newer)
+    older = json.dumps({"format": reporter.FORMAT, "format_version": 0, "matches": []})
+    with pytest.raises(ParseError) as info:
+        from_json(older)
+    assert not isinstance(info.value, NewerFormatError)

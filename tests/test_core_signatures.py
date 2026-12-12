@@ -5,7 +5,19 @@ import re
 import pytest
 
 from lib_fingerprint.core import signatures as signatures_module
-from lib_fingerprint.core.constants import AES_SBOX, CRC32_TABLE, SHA256_K, pack_words
+from lib_fingerprint.core.constants import (
+    AES_INV_SBOX,
+    AES_SBOX,
+    AES_TE0,
+    CRC32_MSB_TABLE,
+    CRC32_TABLE,
+    CRC64_XZ_TABLE,
+    DEFLATE_DIST_CODE,
+    DEFLATE_LENGTH_CODE,
+    SHA256_K,
+    SHA512_K,
+    pack_words,
+)
 from lib_fingerprint.core.errors import SignatureError
 from lib_fingerprint.core.extractors import GO_BUILDINFO_MAGIC
 from lib_fingerprint.core.models import CATEGORIES, EXTRACTORS, LibSignature, VersionPattern
@@ -184,18 +196,51 @@ def test_miniz_has_only_the_little_endian_crc_table():
 
 def test_bzip2_constants():
     bz = by_label(get_signature("bzip2"))
+    # Only the computed CRC table: bzip2's block randomisation table can only be copied from its
+    # source code, so it is not used (see lib_fingerprint/core/PROVENANCE.md).
     assert list(bz) == [
         "bzip2 CRC-32 table (little-endian)",
         "bzip2 CRC-32 table (big-endian)",
-        "bzip2 randomisation table (little-endian)",
-        "bzip2 randomisation table (big-endian)",
     ]
     # MSB-first CRC-32 (polynomial 0x04C11DB7): 0x00000000, 0x04C11DB7, 0x09823B6E, ...
     assert bz["bzip2 CRC-32 table (big-endian)"].startswith(bytes.fromhex("00000000" "04c11db7" "09823b6e"))
-    # BZ2_rNums begins 619, 720, 127, 481 ...
-    assert bz["bzip2 randomisation table (little-endian)"].startswith(bytes.fromhex("6b020000" "d0020000" "7f000000"))
-    assert bz["bzip2 randomisation table (big-endian)"].startswith(bytes.fromhex("0000026b" "000002d0"))
+    assert bz["bzip2 CRC-32 table (big-endian)"] == pack_words(CRC32_MSB_TABLE[:8], 4, big_endian=True)
     assert all(len(value) == 32 for value in bz.values())
+
+
+def _computed_tables() -> dict[str, bytes]:
+    """Every lookup table a built-in signature may use, built from the specifications in :mod:`.constants`."""
+    tables: dict[str, bytes] = {}
+    for label, words, width, count in (
+        ("CRC-32 table", CRC32_TABLE, 4, 8),
+        ("CRC-64/XZ table", CRC64_XZ_TABLE, 8, 4),
+        ("bzip2 CRC-32 table", CRC32_MSB_TABLE, 4, 8),
+        ("AES T-table Te0", AES_TE0, 4, 8),
+        ("SHA-256 round constants", SHA256_K, 4, 8),
+        ("SHA-512 round constants", SHA512_K, 8, 4),
+    ):
+        tables[f"{label} (little-endian)"] = pack_words(words[:count], width)
+        tables[f"{label} (big-endian)"] = pack_words(words[:count], width, big_endian=True)
+    tables["AES S-box"] = bytes(AES_SBOX[:32])
+    tables["AES inverse S-box"] = bytes(AES_INV_SBOX[:32])
+    tables["DEFLATE distance code table"] = DEFLATE_DIST_CODE[:32]
+    tables["DEFLATE length code table"] = DEFLATE_LENGTH_CODE[:32]
+    return tables
+
+
+def test_every_built_in_table_is_computed_from_a_specification():
+    # Licence hygiene: no built-in constant is a table copied from a library's source code.
+    tables = _computed_tables()
+    for sig in SIGNATURES:
+        for label, value in zip(sig.constant_labels, sig.constants):
+            assert tables.get(label) == value, (sig.name, label)
+
+
+def test_no_built_in_text_is_copied_library_data():
+    # Brotli's static dictionary is data that can only be copied; no excerpt of it is used.
+    for sig in SIGNATURES:
+        for text in sig.error_strings:
+            assert "timedownlife" not in text, sig.name
 
 
 def test_crypto_constants_shared_by_crypto_libraries():

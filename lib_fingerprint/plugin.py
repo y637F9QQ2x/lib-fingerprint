@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import threading
 import traceback
@@ -15,6 +16,7 @@ from .bn_adapter import (
     SELECTION_METADATA_KEY,
     TAG_TYPE_NAME,
     ScanOutcome,
+    TagResult,
     count_tags,
     file_offset_to_address,
     has_report,
@@ -67,6 +69,7 @@ CMD_EXPORT_CYCLONEDX = MENU + "\\Export last report\\CycloneDX SBOM..."
 CMD_EXPORT_SPDX = MENU + "\\Export last report\\SPDX SBOM..."
 CMD_EXPORT_SIGNATURES = MENU + "\\Export built-in signatures..."
 _NO_REPORT = "No report yet: run 'Library Fingerprint > Scan binary' first."
+_BUSY = "Library Fingerprint is already scanning or tagging this file. Wait for it to finish first."
 
 # Views with a scan in progress (one scan per view at a time).
 _RUNNING: set[object] = set()
@@ -97,18 +100,23 @@ def _view_key(bv: object) -> object:
 
 
 class ScanTask(bn.BackgroundTaskThread):
-    """Cancellable background task that runs ``work(task)``.
+    """Background task that runs ``work(task)`` (cancellable unless ``cancellable`` is false).
 
     Binary Ninja's thread wrapper calls ``finish()`` after ``run()``; ``run``
     makes sure no exception escapes unreported and always calls ``done``.
+    ``outcome`` is what ``work`` returned (a :class:`ScanOutcome` for a scan).
     """
 
     def __init__(
-        self, title: str, work: Callable[[ScanTask], ScanOutcome | None], done: Callable[[], None] | None = None
+        self,
+        title: str,
+        work: Callable[[ScanTask], object],
+        done: Callable[[], None] | None = None,
+        cancellable: bool = True,
     ) -> None:
-        super().__init__(f"{TITLE}: {title}", True)
+        super().__init__(f"{TITLE}: {title}", cancellable)
         self.title = title
-        self.outcome: ScanOutcome | None = None
+        self.outcome: object = None
         self.error: Exception | None = None
         self._work = work
         self._done = done
@@ -156,19 +164,51 @@ def _summary(report: Report) -> str:
     return f"{len(libraries)} librar{'y' if len(libraries) == 1 else 'ies'} detected{': ' if names else ''}{names}{more}{modules}"
 
 
-def _scan(bv: object, title: str, runner: Callable[..., ScanOutcome], key: str) -> ScanTask | None:
-    view = _view_key(bv)
-    with _RUNNING_LOCK:
-        if view in _RUNNING:
-            _message("A Library Fingerprint scan is already running for this file. Wait for it to finish "
-                     "or cancel it in the status bar first.")
-            return None
-        _RUNNING.add(view)
+def _start(
+    bv: object,
+    title: str,
+    work: Callable[[ScanTask], object],
+    *,
+    exclusive: bool,
+    busy: str = _BUSY,
+    cancellable: bool = True,
+) -> ScanTask | None:
+    """Run ``work`` in a background task; ``None`` (after telling the user) when the file is busy.
 
-    def release() -> None:
+    An ``exclusive`` task (a scan or a tagging run) holds the per-file guard
+    while it runs, so two of them never overlap on one file.
+    """
+    release: Callable[[], None] | None = None
+    if exclusive:
+        view = _view_key(bv)
         with _RUNNING_LOCK:
-            _RUNNING.discard(view)
+            if view in _RUNNING:
+                _message(busy)
+                return None
+            _RUNNING.add(view)
+        release = functools.partial(_release, view)
+    task = ScanTask(title, work, release, cancellable)
+    try:
+        task.start()
+    except Exception:
+        if release is not None:
+            release()
+        raise
+    return task
 
+
+def _release(view: object) -> None:
+    """Let the next scan or tagging run of ``view`` start."""
+    with _RUNNING_LOCK:
+        _RUNNING.discard(view)
+
+
+def _finished(task: ScanTask | None) -> object:
+    """What ``task`` produced if it has already finished (a synchronous runner), else ``None``."""
+    return None if task is None else task.outcome
+
+
+def _scan(bv: object, title: str, runner: Callable[..., ScanOutcome], key: str) -> ScanTask | None:
     def work(task: ScanTask) -> ScanOutcome | None:
         run_config, problems = read_config(bv)
         notes = [f"Setting problem: {problem}" for problem in problems]
@@ -190,13 +230,11 @@ def _scan(bv: object, title: str, runner: Callable[..., ScanOutcome], key: str) 
             _message(signature_set.notes[0], error=True)
         return outcome
 
-    task = ScanTask(title, work, release)
-    try:
-        task.start()
-    except Exception:
-        release()
-        raise
-    return task
+    busy = (
+        "A Library Fingerprint scan is already running for this file. Wait for it to finish "
+        "or cancel it in the status bar first."
+    )
+    return _start(bv, title, work, exclusive=True, busy=busy)
 
 
 def scan_binary(bv: object) -> ScanTask | None:
@@ -265,11 +303,8 @@ def _choose_report_key(bv: object, action: str) -> str | None:
     return stored[int(index)][0]
 
 
-def _last_report(bv: object, action: str = "use") -> Report | None:
-    """The stored report to ``action`` (see :func:`_choose_report_key`), or ``None`` after telling the user why."""
-    key = _choose_report_key(bv, action)
-    if key is None:
-        return None
+def _load_chosen(bv: object, key: str) -> Report | None:
+    """The report stored under ``key``, or ``None`` after telling the user why (runs in a background task)."""
     report, problem = load_report(bv, key)
     if problem:
         _log("warn", problem)
@@ -281,17 +316,37 @@ def _last_report(bv: object, action: str = "use") -> Report | None:
 
 
 def show_last_report(bv: object) -> Report | None:
-    """Command: show a stored report again (asks which one when both kinds exist)."""
-    report = _last_report(bv, "show")
-    if report is not None:
-        _show_report(bv, report)
-    return report
+    """Command: show a stored report again (asks which one when both kinds exist).
+
+    The report is loaded and rendered in a background task, since a large
+    one takes a while. Returns the report when that task has already
+    finished (as with a synchronous task runner; Binary Ninja ignores the
+    value), else ``None``.
+    """
+    key = _choose_report_key(bv, "show")
+    if key is None:
+        return None
+
+    def work(task: ScanTask) -> Report | None:
+        report = _load_chosen(bv, key)
+        if report is not None:
+            _show_report(bv, report)
+        return report
+
+    outcome = _finished(_start(bv, "showing the report", work, exclusive=False, cancellable=False))
+    return outcome if isinstance(outcome, Report) else None
 
 
-def tag_last_report(bv: object):
-    """Command: tag every evidence location of a stored report (one undo step)."""
-    report = _last_report(bv, "tag")
-    if report is None:
+def tag_last_report(bv: object) -> TagResult | None:
+    """Command: tag every evidence location of a stored report (one undo step).
+
+    The questions are asked here; loading the report and tagging run in a
+    background task that no scan of the same file overlaps. Returns the
+    :class:`~.bn_adapter.TagResult` when that task has already finished,
+    else ``None``.
+    """
+    key = _choose_report_key(bv, "tag")
+    if key is None:
         return None
     run_config, _problems = read_config(bv)
     replace_existing = False
@@ -307,20 +362,28 @@ def tag_last_report(bv: object):
         if answer == bn.MessageBoxButtonResult.CancelButton:
             return None
         replace_existing = answer == bn.MessageBoxButtonResult.YesButton
-    result = tag_report(bv, report, replace_existing=replace_existing, tag_functions=run_config.tag_functions)
-    parts = [f"Added {result.added} tag(s) of type 'Library Fingerprint'"]
-    if result.functions:
-        parts.append(f"{result.functions} of them on functions that reference the evidence")
-    if result.removed:
-        parts.append(f"removed {result.removed} older tag(s)")
-    if result.duplicates:
-        parts.append(f"{result.duplicates} location(s) were already tagged")
-    if result.skipped:
-        parts.append(f"{result.skipped} location(s) were skipped (not mapped, or over the limit of 1000 tags)")
-    message = "; ".join(parts) + ". Undo removes them in one step."
-    _log("info", message)
-    _message(message)
-    return result
+
+    def work(task: ScanTask) -> TagResult | None:
+        report = _load_chosen(bv, key)
+        if report is None:
+            return None
+        result = tag_report(bv, report, replace_existing=replace_existing, tag_functions=run_config.tag_functions)
+        parts = [f"Added {result.added} tag(s) of type 'Library Fingerprint'"]
+        if result.functions:
+            parts.append(f"{result.functions} of them on functions that reference the evidence")
+        if result.removed:
+            parts.append(f"removed {result.removed} older tag(s)")
+        if result.duplicates:
+            parts.append(f"{result.duplicates} location(s) were already tagged")
+        if result.skipped:
+            parts.append(f"{result.skipped} location(s) were skipped (not mapped, or over the limit of 1000 tags)")
+        message = "; ".join(parts) + ". Undo removes them in one step."
+        _log("info", message)
+        _message(message)
+        return result
+
+    outcome = _finished(_start(bv, "tagging evidence", work, exclusive=True, cancellable=False))
+    return outcome if isinstance(outcome, TagResult) else None
 
 
 def remove_evidence_tags(bv: object) -> int:
@@ -355,22 +418,35 @@ def _write(path: str, text: str) -> str | None:
 
 
 def export_report(bv: object, fmt: str) -> str | None:
-    """Write a stored report to a file chosen by the user (``fmt``: json, md, cyclonedx or spdx)."""
-    report = _last_report(bv, "export")
-    if report is None:
+    """Write a stored report to a file chosen by the user (``fmt``: json, md, cyclonedx or spdx).
+
+    The file name is asked here; loading, rendering and writing run in a
+    background task. Returns the path when that task has already finished,
+    else ``None``.
+    """
+    key = _choose_report_key(bv, "export")
+    if key is None:
         return None
     label, pattern, suffix, render = _EXPORTS[fmt]
-    scope = ".selection" if report.scope else ""
-    default = view_name(bv) + scope + suffix
+    # The small info entry says whether it is a selection report, without loading the report.
+    info = report_info(bv, key)
+    selection = key == SELECTION_METADATA_KEY or bool(info and info[1])
+    default = view_name(bv) + (".selection" if selection else "") + suffix
     chosen = interaction.get_save_filename_input(f"Save report as {label}", pattern, default)
     if not chosen:
         return None
     path = os.fspath(chosen)
-    if _write(path, render(report)) is None:
-        return None
-    _log("info", f"wrote the report as {label} to {path}")
-    _message(f"Report saved as {label} to {path}.")
-    return path
+
+    def work(task: ScanTask) -> str | None:
+        report = _load_chosen(bv, key)
+        if report is None or _write(path, render(report)) is None:
+            return None
+        _log("info", f"wrote the report as {label} to {path}")
+        _message(f"Report saved as {label} to {path}.")
+        return path
+
+    outcome = _finished(_start(bv, f"exporting the report as {label}", work, exclusive=False, cancellable=False))
+    return outcome if isinstance(outcome, str) else None
 
 
 def export_json(bv: object) -> str | None:
@@ -443,12 +519,55 @@ COMMANDS: tuple[tuple[str, str, str, Callable[..., object], Callable[..., bool] 
 )
 
 
+_SCOPED_GETTERS = {
+    "number": "get_double_with_scope",
+    "boolean": "get_bool_with_scope",
+    "string": "get_string_with_scope",
+    "array": "get_string_list_with_scope",
+}
+_SETTERS = {"number": "set_double", "boolean": "set_bool", "string": "set_string", "array": "set_string_list"}
+
+
+def _carry_over_legacy_settings(settings: object) -> int:
+    """Copy user values saved under the earlier keys (``libfingerprint.*``) to the current keys.
+
+    Every current setting names its earlier key in ``aliases``, and Binary
+    Ninja reads a value saved under that key as the current one by itself.
+    This covers what aliases cannot: an earlier key that is registered as a
+    setting of its own (an older copy of the plugin loaded in the same
+    session), whose saved value would otherwise be ignored. A value is copied
+    only when the current key has no user value, so a value chosen under the
+    current key always wins and running this again copies nothing. Returns
+    how many values were copied.
+    """
+    user = bn.SettingsScope.SettingsUserScope
+    copied = 0
+    for spec in config.SETTINGS:
+        legacy = config.legacy_key(spec.key)
+        try:
+            read = getattr(settings, _SCOPED_GETTERS[spec.kind])
+            _current, scope = read(spec.key, None, user)
+            if scope == user:
+                continue
+            value, legacy_scope = read(legacy, None, user)
+            if legacy_scope != user:
+                continue
+            if getattr(settings, _SETTERS[spec.kind])(spec.key, value, None, user):
+                copied += 1
+                _log("info", f"carried the value of {legacy} over to {spec.key}")
+        except Exception as exc:  # host API failure: the current key keeps its value or default
+            _log("warn", f"could not carry {legacy} over to {spec.key}: {exc!r}")
+    return copied
+
+
 def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(config.SETTINGS_GROUP, config.SETTINGS_GROUP_TITLE)
     for spec in config.SETTINGS:
-        if not settings.register_setting(spec.key, config.setting_properties(spec)):
+        # Registering a key a second time (the plugin loaded twice in one process) also returns False.
+        if not settings.register_setting(spec.key, config.setting_properties(spec)) and not settings.contains(spec.key):
             _log("warn", f"setting {spec.key} was rejected by Binary Ninja; its default will be used")
+    _carry_over_legacy_settings(settings)
 
 
 def register() -> bool:

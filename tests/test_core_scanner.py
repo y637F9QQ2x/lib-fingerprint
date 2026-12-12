@@ -27,7 +27,7 @@ from lib_fingerprint.core.scanner import (
 CRC_TABLE = bytes.fromhex("00000000963007772c610eeeba510999")
 ZLIB_STRINGS = ("incorrect header check", "invalid distance too far back", "invalid block type")
 ZLIB_BANNER = b" inflate 1.3.1 Copyright 1995-2024 Mark Adler "
-SERDE_PATH = b"/home/u/.cargo/registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.197/src/de.rs"
+SERDE_PATH = b"/opt/rs/.cargo/registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.197/src/de.rs"
 SERDE_TEXT = "registry/src/index.crates.io-6f17d22bba15001f/serde-1.0.197/"
 
 

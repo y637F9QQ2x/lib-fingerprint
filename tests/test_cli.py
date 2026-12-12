@@ -1,4 +1,4 @@
-"""The command-line scanner (python -m lib_fingerprint.core)."""
+"""The command-line scanner (python -m lib_fingerprint), which lives outside the core because it does file I/O."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import sys
 
 import pytest
 
-from lib_fingerprint.core import __main__ as cli
+from lib_fingerprint import cli
+from lib_fingerprint.core.errors import ParseError
 from lib_fingerprint.core.models import Report
 from lib_fingerprint.core.reporter import from_json
 from lib_fingerprint.core.scanner import ScanOptions
@@ -155,11 +156,11 @@ def test_file_format(head, expected):
 
 
 def test_module_entry_point(sample, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["lib_fingerprint.core", str(sample), "-f", "json"])
+    monkeypatch.setattr(sys, "argv", ["lib_fingerprint", str(sample), "-f", "json"])
     # runpy executes the module afresh; an already imported copy would only trigger a warning.
-    monkeypatch.delitem(sys.modules, "lib_fingerprint.core.__main__", raising=False)
+    monkeypatch.delitem(sys.modules, "lib_fingerprint.__main__", raising=False)
     with pytest.raises(SystemExit) as info:
-        runpy.run_module("lib_fingerprint.core", run_name="__main__")
+        runpy.run_module("lib_fingerprint", run_name="__main__")
     assert info.value.code == 0
     assert '"format": "lib-fingerprint-report"' in capsys.readouterr().out
 
@@ -168,7 +169,7 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit) as info:
         cli.main(["--version"])
     assert info.value.code == 0
-    assert "1.2.0" in capsys.readouterr().out
+    assert "1.2.1" in capsys.readouterr().out
 
 
 def test_no_wide_and_string_options(tmp_path, capsys):
@@ -251,3 +252,46 @@ def test_output_dir_errors(sample, tmp_path, capsys):
 def test_json_array_helper():
     assert cli._json_array([]) == "[]\n"
     assert json.loads(cli._json_array(['{\n  "a": 1\n}\n', "[2]\n"])) == [{"a": 1}, [2]]
+
+
+# ------------------------------------------------------------------ hardening
+
+
+def test_many_disabled_names_still_give_a_report(sample, capsys):
+    args = [sample, "-f", "json"]
+    for number in range(200):
+        args += ["-d", f"no-such-library-{number:03d}"]
+    status, out, err = run(capsys, *args)
+    assert status == 0 and err == ""
+    report = from_json(out)
+    assert all(len(note) <= 1024 for note in report.notes)
+    assert "Disabled: no-such-library-000" in report.notes[-1] and report.notes[-1].endswith(" and 184 more.")
+    assert any(note.startswith("Unknown names in the disabled list: ") for note in report.notes)
+
+
+def test_signature_file_must_be_a_regular_file(sample, tmp_path, capsys):
+    status, out, err = run(capsys, sample, "-s", tmp_path)
+    assert status == 1 and out == "" and "not a regular file" in err
+
+
+def test_a_parse_error_while_scanning_is_reported_without_a_traceback(sample, tmp_path, capsys, monkeypatch):
+    def broken(path, *args, **kwargs):
+        raise ParseError("bad region")
+
+    monkeypatch.setattr(cli, "scan_file", broken)
+    status, out, err = run(capsys, sample)
+    assert status == 1 and out == "" and err == f"error: {sample}: bad region\n"
+
+
+def test_output_dir_numbers_names_that_differ_only_in_case(tmp_path, capsys):
+    first = tmp_path / "a" / "Sample.bin"
+    second = tmp_path / "b" / "sample.bin"
+    for path in (first, second):
+        path.parent.mkdir()
+        path.write_bytes(ZLIB)
+    out_dir = tmp_path / "reports"
+    out_dir.mkdir()
+    status, out, _err = run(capsys, first, second, "-f", "json", "--output-dir", out_dir)
+    assert status == 0 and out == ""
+    # Case-insensitive file systems (macOS, Windows) would otherwise let the second overwrite the first.
+    assert sorted(p.name for p in out_dir.iterdir()) == ["Sample.bin.libs.json", "sample-2.bin.libs.json"]

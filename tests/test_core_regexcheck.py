@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import re
+import time
 
 import pytest
 
 from lib_fingerprint.core.errors import SignatureError
 from lib_fingerprint.core.regexcheck import (
+    MAX_AMBIGUOUS,
     MAX_REGEX_LENGTH,
+    ambiguity,
     anchor_in_regex,
     check_regex,
     compile_regex,
@@ -162,3 +165,92 @@ def test_anchor_in_regex():
     assert anchor_in_regex(r"(\d+) \(c\) 2003-20\d\d Aris", " (c) 2003-")
     assert not anchor_in_regex(r"(\d+) \(c\) 2003", "2004")
     assert not anchor_in_regex(r"abc", "")
+
+
+# ------------------------------------------------------------------ ambiguity (backtracking cost)
+
+AMBIGUOUS = [
+    # Adjacent repeats that can take the same characters: polynomial backtracking.
+    r"evil\d{0,255}\d{0,255}\d{0,255}\d{0,255}\d{0,255}Z(\d)",
+    r"x[0-9a]{0,255}[0-9]{0,255}y",
+    r"a\d*\d*b",
+    # Overlapping alternations in sequence: exponential backtracking.
+    r"(?:\d|\d)(?:\d|\d)",
+    r"(?:a|ab)(?:a|ab)(?:a|ab)",
+    # An ambiguous body inside a bounded group repeat counts once per repetition.
+    r"(?:\d{0,9}\.?){4}",
+    r"(?:a|a){2}",
+    # Inside an unbounded group (also refused as a nested quantifier).
+    r"(a|a)+",
+    # Inside a look-ahead.
+    r"x(?=\d{0,9}\d{0,9}y)",
+]
+
+
+@pytest.mark.parametrize("regex", AMBIGUOUS)
+def test_ambiguous_shapes_are_rejected(regex):
+    with pytest.raises(SignatureError, match="ambiguous|nested quantifiers"):
+        compile_regex(regex)
+
+
+def test_ambiguity_message_counts_the_ambiguous_parts():
+    with pytest.raises(SignatureError, match=r"the regex has 5 ambiguous repeats or alternations"):
+        check_regex(r"evil\d{0,255}\d{0,255}\d{0,255}\d{0,255}\d{0,255}Z(\d)")
+    assert ambiguity(r"(?:\d{0,9}\.?){4}") == (8, False)
+
+
+@pytest.mark.parametrize(
+    "regex,expected",
+    [
+        (r"\d+\.\d+\.\d+", 0),
+        (r"examplelib v(\d+\.\d+\.\d+)", 0),
+        (r"build id ([0-9a-f]{16})", 0),
+        (r"(?<![\w.])(\d+\.\d+\.\d+)\x00", 0),
+        (r"GNU C Library [^\n]{0,80}?release version (\d+)", 1),
+        (r"[0-9a-f]{40,64}(?:alt[12])?(?![0-9a-z])", 1),
+        (r"\d{0,255}\dZ", 1),
+        (r"abc|abd", 1),
+        (r"[-+][\w.+~-]{0,64} \(", 0),
+        (r"(?:\.\d{1,3}){0,2}\.zlib", 1),
+    ],
+)
+def test_at_most_one_ambiguous_part_is_accepted(regex, expected):
+    assert ambiguity(regex) == (expected, False)
+    assert check_regex(regex) == regex
+
+
+def test_every_built_in_and_readme_pattern_passes_the_ambiguity_rule():
+    from lib_fingerprint.core.sigfile import parse_signature_file, signatures_to_json
+    from lib_fingerprint.core.signatures import SIGNATURES
+
+    patterns = [pattern.regex for sig in SIGNATURES for pattern in sig.version_patterns]
+    assert len(patterns) >= 77
+    for regex in patterns:
+        total, unbounded = ambiguity(regex)
+        assert total <= MAX_AMBIGUOUS and not unbounded, regex
+        compile_regex(regex)
+    signatures, _disabled = parse_signature_file(signatures_to_json(SIGNATURES))
+    assert signatures == SIGNATURES
+    for regex in (r"examplelib v(\d+\.\d+\.\d+)", r"build id ([0-9a-f]{16})", r"(?<![\w.])(\d+\.\d+\.\d+)\x00"):
+        compile_regex(regex)
+
+
+@pytest.mark.parametrize(
+    "regex,data",
+    [
+        (r"\d{0,255}\dZ", b"7" * 8192),
+        (r"v\d{0,255}\dZ", (b"v" + b"0" * 255) * 32),
+        (r"GNU C Library [^\n]{0,80}?release version (\d+)", b"GNU C Library release versio" * 300),
+        (r"\d{1,255}\.\d{1,255}\.\d{1,255}x", b"1." * 4096),
+        (r"[0-9a-f]{40,64}(?:alt[12])?(?![0-9a-z])", b"a" * 8192),
+        (r"(?<![\w.])(\d+\.\d+\.\d+)\x00", b"1." * 4096),
+        (r"\d+\d", bytes(8192)),
+    ],
+)
+def test_accepted_worst_cases_match_8_kib_quickly(regex, data):
+    # An algorithmic bound, not a benchmark: an exponential or high-degree shape would take minutes.
+    compiled = compile_regex(regex)
+    start = time.process_time()
+    for _match in compiled.finditer(data):
+        pass
+    assert time.process_time() - start < 1.0
