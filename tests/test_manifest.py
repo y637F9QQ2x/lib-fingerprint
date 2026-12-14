@@ -92,7 +92,7 @@ def test_version(manifest):
     from lib_fingerprint import __version__
 
     version = manifest["version"]
-    assert version == "1.2.1" == __version__
+    assert version == "1.2.2" == __version__
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version)
     assert len(version) <= 16
 

@@ -43,6 +43,7 @@ from types import MappingProxyType
 from .byteio import escape_bytes, plain_text, printable_span
 from .errors import ParseError, SignatureError
 from .extractors import (
+    MAX_GO_BLOBS,
     MAX_GO_MODULES,
     EspAppDesc,
     GoBuildInfo,
@@ -138,6 +139,10 @@ MAX_VERSION_TEXTS = 4096
 MAX_VERSION_TEXT = 128
 #: Distinct Rust crates (name, version, source) recorded at most.
 MAX_CRATES = 4096
+#: Pre-1.18 Go build info headers kept per scanner (resolving one reads up to about 1 MiB).
+MAX_GO_POINTER_HEADERS = MAX_GO_BLOBS
+#: Decoded Go build info blobs, and separately sentinel-framed module texts, kept per scanner.
+MAX_GO_INFOS = 4 * MAX_GO_BLOBS
 #: Longest package URL a match may carry (what :class:`~.models.LibMatch` accepts).
 MAX_PURL_LENGTH = MAX_URL_TEMPLATE_LENGTH + MAX_VERSION_LENGTH * 3
 #: Confidence of a library whose strings may come from a Go or Rust port is multiplied by this.
@@ -743,16 +748,31 @@ class Scanner:
             found = scan_go(buffer, base)
             if found.truncated:
                 self._limited.add("Go build info: magic occurrence limit reached")
+            # Regions are scanned one by one, so these limits hold for the whole scan, not per region.
             for info in found.infos:
-                self._go.setdefault(self._key(space, info.offset), info)
+                key = self._key(space, info.offset)
+                if key not in self._go and len(self._go) >= MAX_GO_INFOS:
+                    self._limited.add(f"Go build info: only the first {MAX_GO_INFOS} blobs are decoded")
+                    break
+                self._go.setdefault(key, info)
             for offset, header in found.pointer_headers:
-                self._go_pointer.setdefault(self._key(space, offset), header)
+                key = self._key(space, offset)
+                if key not in self._go_pointer and len(self._go_pointer) >= MAX_GO_POINTER_HEADERS:
+                    self._limited.add(
+                        f"Go build info: only the first {MAX_GO_POINTER_HEADERS} pre-1.18 headers are resolved"
+                    )
+                    break
+                self._go_pointer.setdefault(key, header)
             self._go_rejected.update(self._key(space, offset) for offset in found.rejected)
             infos, truncated = _find_go_modinfo_sentinels(buffer, base)
             if truncated:
                 self._limited.add("Go module information: sentinel limit reached")
             for info in infos:
-                self._go_modinfo.setdefault(self._key(space, info.offset), info)
+                key = self._key(space, info.offset)
+                if key not in self._go_modinfo and len(self._go_modinfo) >= MAX_GO_INFOS:
+                    self._limited.add(f"Go module information: only the first {MAX_GO_INFOS} blocks are decoded")
+                    break
+                self._go_modinfo.setdefault(key, info)
         if options.rust_crates:
             if cancelled():
                 return False
@@ -963,23 +983,39 @@ class Scanner:
         """``(space, offset)`` of pre-1.18 Go headers that still need :meth:`resolve_go_pointers`."""
         return sorted(key for key in self._go_pointer if key not in self._go_resolved)
 
-    def resolve_go_pointers(self, read: Callable[[int, int], object]) -> int:
+    def resolve_go_pointers(
+        self, read: Callable[[int, int], object], should_cancel: Callable[[], bool] | None = None
+    ) -> int:
         """Decode pre-1.18 Go build information by following its pointers with ``read(address, size)``.
 
-        ``read`` reads virtual addresses. Returns the number of headers decoded.
+        ``read`` reads virtual addresses. Headers with the same pointers are
+        resolved once. ``should_cancel()`` is checked before each header; when
+        it is true the scan is marked cancelled and the rest stays unresolved.
+        Returns the number of headers decoded.
         """
         self._final = None
         done = 0
+        # (pointer size, big endian, version pointer, module pointer) -> decoded info or the error text.
+        resolved: dict[tuple[int, bool, int, int], GoBuildInfo | str] = {}
         for key, header in sorted(self._go_pointer.items()):
             if key in self._go_resolved:
                 continue
-            try:
-                info = resolve_pointer_buildinfo(key[1], header, read)
-            except ParseError as exc:
-                self._go_unresolved[key] = str(exc)
+            if should_cancel is not None and should_cancel():
+                self._cancelled = True
+                return done
+            pointers = (header.pointer_size, header.big_endian, header.version_pointer, header.modinfo_pointer)
+            outcome = resolved.get(pointers)
+            if outcome is None:
+                try:
+                    outcome = resolve_pointer_buildinfo(key[1], header, read)
+                except ParseError as exc:
+                    outcome = str(exc)
+                resolved[pointers] = outcome
+            if isinstance(outcome, str):
+                self._go_unresolved[key] = outcome
                 continue
             self._go_unresolved.pop(key, None)
-            self._go_resolved[key] = info
+            self._go_resolved[key] = outcome if outcome.offset == key[1] else replace(outcome, offset=key[1])
             done += 1
         return done
 

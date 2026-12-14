@@ -71,6 +71,8 @@ GO_FLAG_INLINE = 0x2
 GO_ALIGN = 16
 #: Longest version or module-info string accepted.
 MAX_GO_STRING = 1 << 20
+#: Longest toolchain version string accepted (``runtime.buildVersion`` is far shorter, even with a GOEXPERIMENT suffix).
+MAX_GO_VERSION = 1024
 #: Most modules (main + dependencies) accepted in one build info blob.
 MAX_GO_MODULES = 4096
 MAX_GO_LINES = 3 * MAX_GO_MODULES
@@ -239,10 +241,10 @@ def _decode(raw: bytes, what: str) -> str:
         raise ParseError(f"{what} is not valid UTF-8") from None
 
 
-def _read_go_string(reader: ByteReader, what: str) -> bytes:
+def _read_go_string(reader: ByteReader, what: str, limit: int = MAX_GO_STRING) -> bytes:
     length = reader.uvarint()
-    if length > MAX_GO_STRING:
-        raise ParseError(f"{what} length {length} exceeds {MAX_GO_STRING}")
+    if length > limit:
+        raise ParseError(f"{what} length {length} exceeds {limit}")
     return reader.read(length)
 
 
@@ -363,7 +365,7 @@ def parse_go_buildinfo(data: bytes, offset: int = 0) -> GoBuildInfo:
         raise ParseError("Go build info uses the pre-1.18 pointer format")
     reader = ByteReader(data)
     reader.seek(offset + GO_HEADER_SIZE)
-    raw_version = _decode(_read_go_string(reader, "Go version"), "Go version")
+    raw_version = _decode(_read_go_string(reader, "Go version", MAX_GO_VERSION), "Go version")
     length = reader.uvarint()
     if length > MAX_GO_STRING:
         raise ParseError(f"module information length {length} exceeds {MAX_GO_STRING}")
@@ -536,15 +538,16 @@ def _read_exact(read: Callable[[int, int], object], address: int, size: int, wha
 
 
 def _read_go_string_header(
-    read: Callable[[int, int], object], address: int, header: GoHeader, what: str
+    read: Callable[[int, int], object], address: int, header: GoHeader, what: str, limit: int = MAX_GO_STRING
 ) -> tuple[int, bytes]:
+    """Follow the Go string header ``{data, len}`` at ``address``; a ``len`` above ``limit`` is never read."""
     size = header.pointer_size
     raw = _read_exact(read, address, 2 * size, f"{what} string header")
     order = "big" if header.big_endian else "little"
     pointer = int.from_bytes(raw[:size], order)
     length = int.from_bytes(raw[size:], order)
-    if length > MAX_GO_STRING:
-        raise ParseError(f"{what} length {length} exceeds {MAX_GO_STRING}")
+    if length > limit:
+        raise ParseError(f"{what} length {length} exceeds {limit}")
     if length == 0:
         return pointer, b""
     return pointer, _read_exact(read, pointer, length, what)
@@ -562,7 +565,7 @@ def resolve_pointer_buildinfo(
     """
     if header.inline:
         raise ParseError("the header uses the inline format; decode it with parse_go_buildinfo")
-    _pointer, raw_version = _read_go_string_header(read, header.version_pointer, header, "Go version")
+    _pointer, raw_version = _read_go_string_header(read, header.version_pointer, header, "Go version", MAX_GO_VERSION)
     version_text = _decode(raw_version, "Go version")
     modinfo_pointer, modinfo = _read_go_string_header(read, header.modinfo_pointer, header, "module information")
     main, deps, settings = parse_modinfo(modinfo)

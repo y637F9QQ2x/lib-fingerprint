@@ -622,6 +622,123 @@ def test_go_pointer_resolution_failure_is_noted():
     assert scanner.go_pointer_headers() == [("", 0x1000)]
 
 
+class CountingMemory:
+    """Version and module string headers at 0x2000/0x2010 whose data is as long as the limits allow."""
+
+    def __init__(self, version_length=extractors.MAX_GO_VERSION):
+        version = b"go1.16.15" + b" " * (version_length - len(b"go1.16.15"))
+        text = format_modinfo("old.example/app", "v0.1.0").encode() + b"#" * extractors.MAX_GO_STRING
+        modinfo = extractors._MODINFO_START + text
+        modinfo = modinfo[: extractors.MAX_GO_STRING - 17] + b"\n" + extractors._MODINFO_END
+        assert len(modinfo) == extractors.MAX_GO_STRING
+        self.blocks = {
+            0x2000: (0x3000).to_bytes(8, "little") + len(version).to_bytes(8, "little"),
+            0x2010: (0x200000).to_bytes(8, "little") + len(modinfo).to_bytes(8, "little"),
+            0x3000: version,
+            0x200000: modinfo,
+        }
+        self.calls = []
+
+    @property
+    def total(self):
+        return sum(size for _address, size in self.calls)
+
+    def read(self, address, size):
+        self.calls.append((address, size))
+        for start, data in self.blocks.items():
+            if start <= address and address + size <= start + len(data):
+                return data[address - start : address - start + size]
+        return None
+
+
+def header_region(count=16, pointers=(0x2000, 0x2010)):
+    return build_go_pointer_header(*pointers) * count
+
+
+def test_go_pointer_headers_are_capped_across_regions():
+    import tracemalloc
+
+    cap = scanner_module.MAX_GO_POINTER_HEADERS
+    assert cap == extractors.MAX_GO_BLOBS
+    memory = CountingMemory()
+    scanner = Scanner([go_sig()])
+    tracemalloc.start()
+    try:
+        # Separate regions (segments with gaps between them) used to add 16 headers each, without a total limit.
+        for number in range(64):
+            assert scanner.feed(header_region(), 0x10000 * number)
+        assert len(scanner.go_pointer_headers()) == cap
+        assert f"Go build info: only the first {cap} pre-1.18 headers are resolved" in scanner.stats.limited
+        assert scanner.resolve_go_pointers(memory.read) == cap
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # Headers that share their pointers are resolved once: one read of each string header and string.
+    assert memory.total <= 2 * 16 + extractors.MAX_GO_VERSION + extractors.MAX_GO_STRING
+    assert sorted(memory.calls) == [(0x2000, 16), (0x2010, 16), (0x3000, extractors.MAX_GO_VERSION),
+                                    (0x200000, extractors.MAX_GO_STRING)]
+    assert peak < 32 << 20
+    (runtime, module) = scanner.results()
+    assert (runtime.lib, runtime.version) == ("Go runtime", "1.16.15")
+    assert [hit.offset for hit in runtime.hits][:2] == [0, 32]  # each header keeps its own offset
+    assert (module.lib, module.version) == ("old.example/app", "v0.1.0")
+    # A header seen again (overlapping regions) is not a new one.
+    assert scanner.feed(header_region(), 0)
+    assert scanner.go_pointer_headers() == []
+
+
+def test_go_pointer_headers_with_different_pointers_are_each_resolved():
+    memory = CountingMemory(version_length=9)
+    memory.blocks[0x2020] = memory.blocks[0x2000]
+    scanner = Scanner([go_sig()])
+    scanner.feed(header_region(2) + header_region(1, (0x2020, 0x9990)), 0x1000)
+    assert scanner.resolve_go_pointers(memory.read) == 2
+    assert [address for address, _size in memory.calls].count(0x2000) == 1
+    assert [address for address, _size in memory.calls].count(0x2020) == 1
+    notes = scanner.stats.notes
+    assert any(note.startswith("Go build info at 0x1040 (pre-1.18 format) could not be resolved: ") for note in notes)
+    assert scanner.go_pointer_headers() == [("", 0x1040)]
+
+
+def test_go_pointer_resolution_polls_cancel():
+    memory = CountingMemory(version_length=9)
+    scanner = Scanner([go_sig()])
+    scanner.feed(header_region(4), 0)
+    assert scanner.resolve_go_pointers(memory.read, lambda: True) == 0
+    assert memory.calls == [] and scanner.stats.cancelled
+    assert len(scanner.go_pointer_headers()) == 4
+    # Cancelled after the first header: the others stay unresolved.
+    later = Scanner([go_sig()])
+    later.feed(header_region(4), 0)
+    assert later.resolve_go_pointers(memory.read, lambda: bool(memory.calls)) == 1
+    assert later.stats.cancelled and later.go_pointer_headers() == [("", 32), ("", 64), ("", 96)]
+    # Never cancelled: everything is resolved.
+    done = Scanner([go_sig()])
+    done.feed(header_region(4), 0)
+    assert done.resolve_go_pointers(memory.read, lambda: False) == 4 and not done.stats.cancelled
+
+
+def test_go_build_info_blobs_and_module_texts_are_capped_across_regions():
+    cap = scanner_module.MAX_GO_INFOS
+    blob = build_go_buildinfo("go1.21.5", format_modinfo("a.io/b", "v1.0.0"))
+    text = extractors._MODINFO_START + format_modinfo("c.io/d", "v2.0.0").encode() + extractors._MODINFO_END
+    scanner = Scanner([go_sig()])
+    for number in range(cap + 8):
+        assert scanner.feed(blob + bytes(-len(blob) % 16) + text, 0x10000 * number)
+    limited = scanner.stats.limited
+    assert f"Go build info: only the first {cap} blobs are decoded" in limited
+    assert f"Go module information: only the first {cap} blocks are decoded" in limited
+    assert len(scanner._go) == cap and len(scanner._go_modinfo) == cap
+    assert {(m.lib, m.version) for m in scanner.results()} == {
+        ("Go runtime", "1.21.5"), ("a.io/b", "v1.0.0"), ("c.io/d", "v2.0.0")
+    }
+    # Fewer blobs than the limit: no note.
+    few = Scanner([go_sig()])
+    for number in range(4):
+        few.feed(blob + bytes(-len(blob) % 16) + text, 0x10000 * number)
+    assert few.stats.limited == ()
+
+
 def test_go_sentinels_inside_an_inline_blob_are_not_reported_twice():
     blob = build_go_buildinfo("go1.21.5", format_modinfo("a.io/b", "v1.0.0"))
     matches = scan(blob, [go_sig()])

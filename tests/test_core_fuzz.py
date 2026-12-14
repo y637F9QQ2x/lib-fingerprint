@@ -35,10 +35,10 @@ from lib_fingerprint.core.extractors import (
     resolve_pointer_buildinfo,
     scan_go,
 )
-from lib_fingerprint.core.models import Hit, LibMatch, Location, Report, ScanStats
+from lib_fingerprint.core.models import Hit, LibMatch, LibSignature, Location, Report, ScanStats
 from lib_fingerprint.core.regexcheck import compile_regex
 from lib_fingerprint.core.reporter import from_json, to_json
-from lib_fingerprint.core.scanner import Scanner
+from lib_fingerprint.core.scanner import MAX_GO_POINTER_HEADERS, Scanner
 from lib_fingerprint.core.sigfile import parse_signature_file, signatures_from_json, signatures_to_json
 from lib_fingerprint.core.signatures import SIGNATURES
 
@@ -199,6 +199,70 @@ def test_pointer_format_resolution_raises_only_parse_errors():
         parsed = ours(lambda: parse_go_header(header))
         if parsed is not None and not parsed.inline:
             ours(lambda: resolve_pointer_buildinfo(0x1000, parsed, Memory(regions).read))
+    check_cpu(start)
+
+
+class CountingMemory(Memory):
+    """A :class:`Memory` that adds up the bytes every read asks for (readable or not)."""
+
+    def __init__(self, regions: dict[int, bytes]) -> None:
+        super().__init__(regions)
+        self.requested = 0
+
+    def read(self, address: int, size: int) -> bytes:
+        self.requested += size
+        return super().read(address, size)
+
+
+GO_LENGTHS = (
+    0, 9, extractors.MAX_GO_VERSION, extractors.MAX_GO_VERSION + 1, 1 << 16, extractors.MAX_GO_STRING,
+    extractors.MAX_GO_STRING + 1, 2**32 - 1, 2**63, 2**64 - 1,
+)
+
+
+def pointer_header_regions(rng: random.Random) -> list[tuple[int, bytes]]:
+    """1 to 64 separate regions of pre-1.18 headers with shared or random pointers, some of them mutated."""
+    shared = [(0x5000, 0x5010), (0x5020, 0x5030), (0x5010, 0x5000)]
+    regions = []
+    for number in range(rng.choice((1, 2, 3, 16, 17, 64, rng.randint(1, 64)))):
+        blob = b""
+        for _ in range(rng.randint(1, 20)):
+            if rng.random() < 0.8:
+                pointers = rng.choice(shared)
+            else:
+                pointers = (rng.randrange(1 << 32), rng.randrange(1 << 32))
+            blob += build_go_pointer_header(*pointers, pointer_size=rng.choice((4, 8)), big_endian=rng.random() < 0.2)
+        if rng.random() < 0.3:
+            blob = mutate(rng, blob)
+        regions.append((0x10000 * number, blob))
+    return regions
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_pointer_headers_in_many_regions_cost_bounded_reads(seed):
+    rng = random.Random(600 + seed)
+    go_only = [LibSignature(name="Go runtime", extractor="go-buildinfo", category="runtime")]
+    version = b"go1.16.15" + b" " * (extractors.MAX_GO_VERSION - 9)
+    modinfo = extractors._MODINFO_START + MODINFO.encode() + extractors._MODINFO_END
+    bound = MAX_GO_POINTER_HEADERS * (2 * 16 + extractors.MAX_GO_VERSION + extractors.MAX_GO_STRING)
+    start = time.process_time()
+    for number in range(ITERATIONS // 4):
+        string_headers = b""
+        for pointer in (0x6000, 0x7000, 0x6000, 0x7000):
+            string_headers += pointer.to_bytes(8, "little") + rng.choice(GO_LENGTHS).to_bytes(8, "little")
+        if rng.random() < 0.3:
+            string_headers = mutate(rng, string_headers)
+        memory = CountingMemory({0x5000: string_headers, 0x6000: version, 0x7000: modinfo})
+        scanner = Scanner(go_only)
+        for base, data in pointer_header_regions(rng):
+            assert scanner.feed(data, base) is True
+        assert len(scanner.go_pointer_headers()) <= MAX_GO_POINTER_HEADERS
+        ours(lambda: scanner.resolve_go_pointers(memory.read))
+        assert memory.requested <= bound
+        matches = scanner.results()
+        if number % 10 == 0:
+            report = Report(matches=tuple(matches), stats=scanner.stats)
+            assert from_json(to_json(report)) == report
     check_cpu(start)
 
 

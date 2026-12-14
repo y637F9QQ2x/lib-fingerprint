@@ -248,7 +248,7 @@ def test_scan_records_identity_settings_and_notes():
     outcome = scan_view(view, SIGNATURES, run_config(), notes=["Setting problem: x"])
     report = outcome.report
     assert report.sha256 == hashlib.sha256(bytes(view.file.raw.data)).hexdigest()
-    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.1")
+    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.2")
     assert re.fullmatch(r"[0-9a-f]{64}", report.signature_digest)
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", report.created)
     assert dict(report.settings)["data"] == "mapped+unmapped"
@@ -313,6 +313,89 @@ def test_pre_118_go_build_info_is_resolved_through_the_view():
     found = {m.lib: m for m in report.matches}
     assert found["Go runtime"].version == "1.16.15"
     assert found["old.example/app"].version == "v0.1.0"
+
+
+GO_SIGNATURES = tuple(sig for sig in SIGNATURES if sig.extractor == "go-buildinfo")
+STRINGS_AT = 0x100000  # view offset of the data segment: Go string headers, then the strings
+
+
+def go_header_segments_view(version_length=len(b"go1.16.15")):
+    """64 separate 512-byte segments of 16 pre-1.18 headers each, all pointing at one 1 MiB module text."""
+    start = 0x400000
+    version = b"go1.16.15" + b" " * (version_length - len(b"go1.16.15"))
+    text = format_modinfo("old.example/app", "v0.1.0").encode() + b"#" * extractors.MAX_GO_STRING
+    modinfo = (extractors._MODINFO_START + text)[: extractors.MAX_GO_STRING - 17] + b"\n" + extractors._MODINFO_END
+    version_at, modinfo_at = STRINGS_AT + 0x100, STRINGS_AT + 0x100 + len(version)
+    data = bytearray(modinfo_at + len(modinfo))
+    data[STRINGS_AT : STRINGS_AT + 16] = (start + version_at).to_bytes(8, "little") + len(version).to_bytes(8, "little")
+    data[STRINGS_AT + 16 : STRINGS_AT + 32] = (start + modinfo_at).to_bytes(8, "little") + len(modinfo).to_bytes(8, "little")
+    data[version_at : version_at + len(version)] = version
+    data[modinfo_at : modinfo_at + len(modinfo)] = modinfo
+    headers = build_go_pointer_header(start + STRINGS_AT, start + STRINGS_AT + 16) * 16
+    segments = []
+    for number in range(64):
+        data[0x1000 * number : 0x1000 * number + len(headers)] = headers
+        segments.append(bn.FakeSegment(start + 0x1000 * number, len(headers), 0x1000 * number, len(headers)))
+    segments.append(bn.FakeSegment(start + STRINGS_AT, len(data) - STRINGS_AT, STRINGS_AT, len(data) - STRINGS_AT))
+    return bn.FakeBinaryView(bytes(data), start=start, segments=segments)
+
+
+def large_reads(view):
+    return [(address, size) for address, size in view.read_calls if size >= 64 << 10]
+
+
+def test_go_pointer_headers_in_many_segments_cost_bounded_reads():
+    view = go_header_segments_view()
+    outcome = scan_view(view, GO_SIGNATURES, run_config())
+    assert not outcome.cancelled
+    report = outcome.report
+    found = {m.lib: m for m in report.matches}
+    assert found["Go runtime"].version == "1.16.15" and found["old.example/app"].version == "v0.1.0"
+    cap = extractors.MAX_GO_BLOBS
+    assert f"Go build info: only the first {cap} pre-1.18 headers are resolved" in report.stats.limited
+    # The data segment is fed once; the 1 MiB module text is followed once, not once per header (1024 headers).
+    assert len(large_reads(view)) <= 2
+    resolved = [call for call in view.read_calls if call[0] == 0x400000 + STRINGS_AT + 16 and call[1] == 16]
+    assert len(resolved) == 1
+
+
+def test_an_oversized_go_version_is_never_read_through_the_view():
+    view = go_header_segments_view(version_length=extractors.MAX_GO_STRING)
+    report = scan_view(view, GO_SIGNATURES, run_config()).report
+    version_at = 0x400000 + STRINGS_AT + 0x100
+    assert [call for call in view.read_calls if call[0] == version_at] == []
+    assert len(large_reads(view)) == 1  # the data segment feed only
+    reason = f"Go version length {extractors.MAX_GO_STRING} exceeds {extractors.MAX_GO_VERSION}"
+    assert any(note.endswith(reason) for note in report.stats.notes)
+
+
+def test_cancel_during_go_pointer_resolution_stores_nothing(monkeypatch):
+    view = go_header_segments_view()
+    string_headers = {0x400000 + STRINGS_AT, 0x400000 + STRINGS_AT + 16}
+    reads = []
+    original = view.read
+
+    def read(address, length):
+        if address in string_headers and length == 16:  # a string header read by the resolution, not a feed
+            reads.append(address)
+        return original(address, length)
+
+    view.read = read
+    outcome = scan_view(view, GO_SIGNATURES, run_config(), should_cancel=lambda: bool(reads))
+    assert outcome.cancelled and outcome.report.stats.cancelled and outcome.report.sha256 == ""
+    assert reads == sorted(string_headers)  # one header was resolved, then the cancel was seen
+    # Through the command: the Cancel button stops the resolution and the scan stores nothing.
+    plugin._register_settings()
+    plugin._RUNNING.clear()
+    reads.clear()
+    monkeypatch.setattr(plugin.ScanTask, "is_cancelled", lambda self: bool(reads))
+    try:
+        task = plugin.scan_binary(view)
+    finally:
+        plugin._RUNNING.clear()
+    assert reads == sorted(string_headers)
+    assert task.outcome.cancelled and METADATA_KEY not in view.metadata and view.reports == []
+    assert not has_report(view)
 
 
 def test_progress_and_cancellation():

@@ -8,12 +8,14 @@ import time
 import pytest
 
 from lib_fingerprint.core import extractors
+from lib_fingerprint.core.byteio import encode_uvarint
 from lib_fingerprint.core.errors import ParseError
 from lib_fingerprint.core.extractors import (
     ESP_APP_DESC_MAGIC,
     GO_BUILDINFO_MAGIC,
     GO_HEADER_SIZE,
     MAX_GO_STRING,
+    MAX_GO_VERSION,
     GoHeader,
     GoModule,
     build_go_buildinfo,
@@ -197,6 +199,47 @@ def test_resolve_pointer_buildinfo_errors():
     bad_text = Memory({0x5000: go_string_header(0x6000, 2), 0x6000: b"\xff\xfe"})
     with pytest.raises(ParseError, match="UTF-8"):
         resolve_pointer_buildinfo(0, header, bad_text.read)
+
+
+@pytest.mark.parametrize("length", [MAX_GO_VERSION + 1, MAX_GO_STRING, 2**32 - 1, 2**64 - 1])
+def test_an_oversized_pointer_version_is_rejected_before_it_is_read(length):
+    # runtime.buildVersion is short: a crafted length must not make the host read (and keep) up to 1 MiB.
+    memory, raw = pointer_memory()
+    memory.blocks[0x5000] = go_string_header(0x6000, length)
+    memory.blocks[0x6000] = b"g" * (MAX_GO_VERSION + 1)
+    with pytest.raises(ParseError, match=f"Go version length {length} exceeds {MAX_GO_VERSION}"):
+        resolve_pointer_buildinfo(0, parse_go_header(raw), memory.read)
+    assert memory.calls == [(0x5000, 16)]  # only the string header was read
+
+
+def test_a_pointer_version_of_the_maximum_length_decodes():
+    version = b"go1.16.5" + b" " * (MAX_GO_VERSION - len(b"go1.16.5"))
+    # The module text keeps the larger limit: it may be much longer than a version.
+    deps = [(f"github.com/example/dependency-{number:02d}", f"v1.2.{number}") for number in range(40)]
+    modinfo = wrapped(format_modinfo("example.com/old", "v0.9.0", deps))
+    assert len(modinfo) > MAX_GO_VERSION
+    memory, raw = pointer_memory(version=version, modinfo=modinfo)
+    info = resolve_pointer_buildinfo(0, parse_go_header(raw), memory.read)
+    assert info.go_version == "1.16.5" and len(info.raw_go_version) == MAX_GO_VERSION
+    assert info.main == GoModule("example.com/old", "v0.9.0", "v0.9.0", "main")
+    assert [dep.path for dep in info.deps] == [path for path, _version in deps]
+    assert (0x6000, MAX_GO_VERSION) in memory.calls and (0x7000, len(modinfo)) in memory.calls
+
+
+def test_an_oversized_inline_version_is_rejected():
+    inline_header = GO_BUILDINFO_MAGIC + bytes([8, extractors.GO_FLAG_INLINE]) + bytes(16)
+    assert len(inline_header) == GO_HEADER_SIZE
+    too_long = inline_header + encode_uvarint(MAX_GO_VERSION + 1) + b"g" * (MAX_GO_VERSION + 1) + encode_uvarint(0)
+    with pytest.raises(ParseError, match=f"Go version length {MAX_GO_VERSION + 1} exceeds {MAX_GO_VERSION}"):
+        extractors.parse_go_buildinfo(too_long)
+    longest = "go1.21.5" + " " * (MAX_GO_VERSION - len("go1.21.5"))
+    info = extractors.parse_go_buildinfo(build_go_buildinfo(longest, format_modinfo("a.io/b", "v1.0.0")))
+    assert info.go_version == "1.21.5" and info.raw_go_version == longest
+    assert info.main == GoModule("a.io/b", "v1.0.0", "v1.0.0", "main")
+    # scan_go lists the oversized blob as an undecodable header instead of decoding it.
+    data = too_long + bytes(-len(too_long) % 16)
+    result = scan_go(data)
+    assert result.infos == [] and result.rejected == [0]
 
 
 # ------------------------------------------------------------------ module information sentinels

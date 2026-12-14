@@ -628,7 +628,12 @@ def _run(
             if found:
                 report_notes.append(f"{found} version(s) were read from what version functions return.")
     if not cancelled and scanner.go_pointer_headers():
-        scanner.resolve_go_pointers(lambda address, size: bv.read(address, size))  # type: ignore[attr-defined]
+        scanner.resolve_go_pointers(
+            lambda address, size: bv.read(address, size),  # type: ignore[attr-defined]
+            should_cancel,
+        )
+        # A cancel during the resolution stores nothing, as during the feeds.
+        cancelled = should_cancel is not None and bool(should_cancel())
     if cancelled:
         scanner.mark_cancelled()
     sha256 = "" if cancelled else file_sha256(bv, should_cancel)
