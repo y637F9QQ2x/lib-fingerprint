@@ -311,8 +311,9 @@ def iter_chunks(
                 fresh = max(0, position + got - max(read_until, position))
                 read_until = max(read_until, position + got)
                 yield position, bytes(data), fresh
-            if 0 < got < size:
-                # A hole: continue at the next readable address, without an overlap across it.
+            if got < size:
+                # A hole (also at the very start of the chunk, where Binary Ninja reads nothing):
+                # continue at the next readable address, without an overlap across it.
                 position = _next_readable(view, position + got, position + size)
                 continue
             if seen_until >= end:

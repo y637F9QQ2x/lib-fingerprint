@@ -1240,3 +1240,142 @@ def test_a_merged_window_is_searched_in_pieces(monkeypatch):
     monkeypatch.setattr(scanner_module, "SCAN_WINDOW", 512)
     assert scan(data, [sig]) == whole and [m.version for m in whole] == ["3.4.5"]
     assert max(calls) > 512  # one merged window, evaluated piece by piece
+
+
+# ------------------------------------------------------------------ chunk boundaries, caps and cancellation
+
+
+def builtin(name):
+    return next(sig for sig in SIGNATURES if sig.name == name)
+
+
+def test_a_version_cut_off_at_a_chunk_end_is_replaced_by_the_full_one():
+    pad = b"\x00" * 600
+    data = pad + b"libarchive 3.7.10\x00" + pad
+    cut = len(pad) + len(b"libarchive 3.7.1")  # the first chunk ends inside the banner
+    scanner = Scanner([builtin("libarchive")])
+    scanner.feed(data[:cut], 0)
+    scanner.feed(data[cut - 512 :], cut - 512)
+    (match,) = scanner.results()
+    assert match.version == "3.7.10" and match.versions == ("3.7.10",)
+    assert [m.version for m in scan(data, [builtin("libarchive")])] == ["3.7.10"]
+
+
+def test_a_terminated_string_at_a_chunk_end_waits_for_the_next_chunk():
+    sig = strings_sig("t", "t error one", "t error two", terminated_strings=("t error one",))
+    pad = b"\x00" * 600
+    data = pad + b"t error one, continued\x00" + pad
+    cut = len(pad) + len(b"t error one")
+    scanner = Scanner([sig])
+    scanner.feed(data[:cut], 0)
+    scanner.feed(data[cut - 512 :], cut - 512)
+    assert scanner._states[0].strings[0] == {}  # the overlapping chunk shows no NUL after it
+    kept = Scanner([sig])
+    data = pad + b"t error one\x00" + pad
+    kept.feed(data[:cut], 0)
+    kept.feed(data[cut - 512 :], cut - 512)
+    assert len(kept._states[0].strings[0]) == 1 and not kept._provisional  # a NUL follows it after all
+    last = Scanner([sig])
+    last.feed(pad + b"t error one")  # the end of the region still counts as the end of the string
+    assert len(last._states[0].strings[0]) == 1
+
+
+def test_rust_toolchain_commits_are_capped():
+    scanner = Scanner([builtin("Rust standard library")])
+    for chunk in range(2):
+        data = b"".join(b"/rustc/%040x/library/\x00" % n for n in range(chunk * 100, chunk * 100 + 100))
+        scanner.feed(data, chunk << 20)
+    assert len(scanner._commits) == scanner_module.MAX_COMMITS
+    assert f"Rust toolchain: only the first {scanner_module.MAX_COMMITS} distinct commits are reported" in (
+        scanner.stats.limited
+    )
+    assert len(scanner.results()) == 1
+
+
+def test_a_slow_version_pattern_polls_cancellation_between_pieces():
+    # An accepted custom pattern that starts with an unbounded repeat is quadratic in a digit run; the
+    # merged anchor window is searched piece by piece and the scan can be cancelled between pieces.
+    pattern = VersionPattern(r"(\d+\.\d+) build", near="MYLIB", distance=4096)
+    sig = LibSignature(name="mylib", version_patterns=(pattern,))
+    data = ((b"1" * 2000 + b"MYLIB") * 40)[: 64 << 10]
+    calls = []
+
+    def cancel():
+        calls.append(1)
+        return len(calls) > 1  # the first ask (before the signature) lets the scan start
+
+    scanner = Scanner([sig])
+    assert scanner.feed(data, 0, cancel) is False
+    assert scanner.stats.cancelled and scanner.stats.regions == 0 and len(calls) == 2
+    finished = Scanner([sig])
+    assert finished.feed(data, 0, lambda: False) is True and finished.stats.regions == 1
+
+
+def test_a_slow_version_pattern_polls_cancellation_between_separate_windows():
+    # Anchors spaced so that their windows do not merge: each window is searched in one call, so the
+    # scan must also be cancellable between windows, not only between the pieces of one window.
+    pattern = VersionPattern(r"(\d+\.\d+) build", near="MYLIB", distance=64)
+    sig = LibSignature(name="mylib", version_patterns=(pattern,))
+    data = (b"1" * 300 + b"MYLIB") * 400 + b"\x002.5 build\x00"
+    expected = scan(data, [sig])
+    assert [m.version for m in expected] == ["2.5"]
+    asked = []
+    finished = Scanner([sig])
+    assert finished.feed(data, 0, lambda: asked.append(1) or False) is True
+    assert finished.results() == expected  # asking (and never cancelling) does not change the results
+    windows = len(data) // 305
+    span = 2 * 64 + len(b"MYLIB")
+    assert len(asked) >= 1 + (windows * span) // (scanner_module.PATTERN_PIECE + span)
+    calls = []
+
+    def cancel():
+        calls.append(1)
+        return len(calls) > 1  # the first ask (before the signature) lets the scan start
+
+    scanner = Scanner([sig])
+    assert scanner.feed(data, 0, cancel) is False
+    assert scanner.stats.cancelled and scanner.stats.regions == 0 and len(calls) == 2
+    assert scanner.results() == []  # stopped after about one piece of windows, before the banner
+
+
+def test_the_libssh_pattern_stays_linear_on_long_digit_runs():
+    sig = builtin("libssh")
+    assert [m.version for m in scan(b"libssh 0.10.6 (c) 2003-2023 Aris Adamantiadis\x00", [sig])] == ["0.10.6"]
+    # A match may not start inside a digit run (each such start costs the rest of the run).
+    regex = next(r for p, r, _a in scanner_module._Compiled(sig, ("ascii",)).patterns if "Aris" in p.regex)
+    assert regex.search(b"9" * 40 + b"0.10.6 (c) 2003-2023 Aris Adamantiadis") is None
+
+
+def test_path_extractors_poll_cancellation_between_windows(monkeypatch):
+    from lib_fingerprint.core import textindex
+
+    monkeypatch.setattr(textindex, "SCAN_WINDOW", 256)
+    vendored = b"".join(b"/vendor/crate%d/src/lib.rs\x00" % n for n in range(64))
+    commits = b"".join(b"/rustc/%040x/library/\x00" % n for n in range(64))
+    paths = b"".join(b"/build/zlib-1.2.%d/inflate.c\x00" % n for n in range(64))
+    for call, data in (
+        (lambda poll: extractors.find_rust_crates(vendored, should_cancel=poll)[0], vendored),
+        (lambda poll: extractors.find_rustc_commits(commits, should_cancel=poll), commits),
+        (lambda poll: extractors.find_source_paths(paths, {"zlib"}, should_cancel=poll)[0], paths),
+    ):
+        everything = call(None)
+        asked = []
+        partial = call(lambda: asked.append(1) or True)
+        assert len(everything) == 64 and 0 < len(partial) < 64 and asked
+
+
+def test_cancellation_inside_the_path_extractors_stops_the_feed(monkeypatch):
+    from lib_fingerprint.core import textindex
+
+    monkeypatch.setattr(scanner_module, "SCAN_WINDOW", 16)
+    monkeypatch.setattr(textindex, "SCAN_WINDOW", 64)
+    data = (b"/vendor/crate/src/lib.rs\x00/rustc/%040x/library/\x00/build/zlib-1.2.13/inflate.c\x00" % 7) * 40
+    asked = []
+    assert Scanner([builtin("zlib")]).feed(data, 0, lambda: asked.append(1) or False) is True
+    assert len(asked) > 100  # between the windows of every path search, not only between the extractors
+    for stop_at in [*range(1, len(asked), 7), len(asked)]:
+        calls = []
+        scanner = Scanner([builtin("zlib")])
+        assert scanner.feed(data, 0, lambda: calls.append(1) or len(calls) >= stop_at) is False, stop_at
+        # A search that stopped early is followed by one more ask that tells it from a finished one.
+        assert scanner.stats.cancelled and scanner.stats.regions == 0 and stop_at <= len(calls) <= stop_at + 1

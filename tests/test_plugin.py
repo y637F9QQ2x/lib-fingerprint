@@ -358,6 +358,17 @@ def test_remove_tags_command():
     assert bv.tags == []
 
 
+def test_removing_tags_does_not_overlap_a_running_tagging_task():
+    bv = view()
+    store_report(bv, tagged_report())
+    plugin.tag_last_report(bv)
+    plugin._RUNNING.add(plugin._view_key(bv))  # a tagging (or scan) task of this file is still running
+    assert plugin.remove_evidence_tags(bv) == 0 and len(bv.tags) == 1
+    assert messages()[-1] == "Library Fingerprint is already scanning or tagging this file. Wait for it to finish first."
+    plugin._RUNNING.clear()
+    assert plugin.remove_evidence_tags(bv) == 1 and bv.tags == [] and plugin._RUNNING == set()
+
+
 # ------------------------------------------------------------------ exports
 
 

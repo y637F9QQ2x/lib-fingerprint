@@ -133,7 +133,11 @@ def find_all(
 
 
 def finditer(
-    regex: re.Pattern[bytes], data: bytes, reach: int, window: int | None = None
+    regex: re.Pattern[bytes],
+    data: bytes,
+    reach: int,
+    window: int | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> Iterator[re.Match[bytes]]:
     """The matches ``regex.finditer(data)`` gives, from calls that each examine about ``window + reach`` bytes.
 
@@ -142,12 +146,15 @@ def finditer(
     and the bytes before its start for look-behind. The result is exactly
     that of one call over the whole buffer when no match (with its
     look-ahead) is longer than ``reach`` bytes and ``regex`` cannot match
-    the empty string.
+    the empty string. Before every call after the first, ``should_cancel()``
+    is asked and a true answer ends the iteration early.
     """
     step = _window(window)
     size = len(data)
     position = 0
     while position < size:
+        if position and should_cancel is not None and should_cancel():
+            return
         stop = position + step
         if stop + reach >= size:
             yield from regex.finditer(data, position)

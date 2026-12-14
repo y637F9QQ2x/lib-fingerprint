@@ -110,13 +110,24 @@ def to_cyclonedx(report: Report) -> str:
     return jsonsafe.dumps(document)
 
 
-def _spdx_id(text: str, used: set[str]) -> str:
+def _spdx_id(text: str, used: set[str], next_number: dict[str, int] | None = None) -> str:
+    """A new SPDX id for ``text``: its sanitized base, numbered ``-2``, ``-3``... when ``used`` has it.
+
+    ``next_number`` remembers per base where the numbering goes on, so many
+    names sharing one base cost linear, not quadratic, time (the ids are the
+    same, since ``used`` only grows).
+    """
     base = "SPDXRef-" + (_SPDX_ID_RE.sub("-", text).strip("-") or "package")[:100]
     candidate = base
-    number = 2
-    while candidate in used:
+    number = 2 if next_number is None else next_number.get(base, 2)
+    if candidate in used:
         candidate = f"{base}-{number}"
+        while candidate in used:
+            number += 1
+            candidate = f"{base}-{number}"
         number += 1
+    if next_number is not None:
+        next_number[base] = number
     used.add(candidate)
     return candidate
 
@@ -125,7 +136,8 @@ def to_spdx(report: Report) -> str:
     """SPDX 2.3 JSON document for ``report``."""
     digest = _digest(report)
     used: set[str] = {"SPDXRef-DOCUMENT"}
-    root_id = _spdx_id("binary", used)
+    numbers: dict[str, int] = {}
+    root_id = _spdx_id("binary", used, numbers)
     root: dict[str, Any] = {
         "SPDXID": root_id,
         "name": report.source or "binary",
@@ -140,7 +152,7 @@ def to_spdx(report: Report) -> str:
         {"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": root_id}
     ]
     for match in sbom_components(report):
-        package_id = _spdx_id(match.lib + ("-" + match.version if match.version else ""), used)
+        package_id = _spdx_id(match.lib + ("-" + match.version if match.version else ""), used, numbers)
         package: dict[str, Any] = {
             "SPDXID": package_id,
             "name": match.lib,

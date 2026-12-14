@@ -100,3 +100,39 @@ def test_spdx_ids_stay_unique_and_defaults_apply():
     assert ids == ["SPDXRef-binary", "SPDXRef-a-b", "SPDXRef-a-b-2", "SPDXRef-package"]
     assert document["creationInfo"]["created"] == "1970-01-01T00:00:00Z"
     assert document["name"] == "binary libraries" and "checksums" not in document["packages"][0]
+
+
+def test_spdx_ids_of_many_colliding_names_cost_linear_time():
+    # Go modules with a long common path prefix share one 100-character id base.
+    from lib_fingerprint.core.sbom import _SPDX_ID_RE, _spdx_id
+
+    def reference(text, used):  # the plain first-free numbering the ids must keep
+        base = "SPDXRef-" + (_SPDX_ID_RE.sub("-", text).strip("-") or "package")[:100]
+        candidate, number = base, 2
+        while candidate in used:
+            candidate, number = f"{base}-{number}", number + 1
+        used.add(candidate)
+        return candidate
+
+    names = ["a", "a", "a-2", "a", "!!!", "", "a-3", "a", "a-5", "a", "b"]
+    names += ["example.com/" + "a" * 120 + f"/m{i}" for i in range(50)]
+    expected_used: set[str] = {"SPDXRef-DOCUMENT"}
+    expected = [reference(name, expected_used) for name in names]
+    used: set[str] = {"SPDXRef-DOCUMENT"}
+    numbers: dict[str, int] = {}
+    assert [_spdx_id(name, used, numbers) for name in names] == expected
+    assert "SPDXRef-a-6" in expected  # the numbering went on past a name that took "a-5"
+    assert _spdx_id("a", {"SPDXRef-a"}) == "SPDXRef-a-2"  # without the counters it starts from 2
+
+    class Counting(set):
+        lookups = 0
+
+        def __contains__(self, item):
+            Counting.lookups += 1
+            return super().__contains__(item)
+
+    counting = Counting()
+    numbers = {}
+    for index in range(3000):
+        _spdx_id("example.com/" + "a" * 120 + f"/m{index}", counting, numbers)
+    assert len(counting) == 3000 and Counting.lookups < 3 * 3000

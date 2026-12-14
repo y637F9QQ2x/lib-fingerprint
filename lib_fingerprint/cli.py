@@ -86,6 +86,9 @@ def scan_file(
     position = 0
     head = b""
     truncated = False
+    # A FIFO or device (/dev/zero) would block the read or never reach the end of the file.
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise ParseError("not a regular file")
     with open(path, "rb") as handle:
         previous = b""  # the tail of the last chunk, scanned again so boundary strings are found
         while True:

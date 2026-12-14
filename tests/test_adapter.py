@@ -248,7 +248,7 @@ def test_scan_records_identity_settings_and_notes():
     outcome = scan_view(view, SIGNATURES, run_config(), notes=["Setting problem: x"])
     report = outcome.report
     assert report.sha256 == hashlib.sha256(bytes(view.file.raw.data)).hexdigest()
-    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.2")
+    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.3")
     assert re.fullmatch(r"[0-9a-f]{64}", report.signature_digest)
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", report.created)
     assert dict(report.settings)["data"] == "mapped+unmapped"
@@ -740,6 +740,14 @@ def test_short_reads_never_yield_more_new_bytes_than_data():
     assert all(0 < fresh <= len(data) for _start, data, fresh in chunks)
     assert sum(fresh for _start, _data, fresh in chunks) == 0xC00  # every readable byte once
     assert [start for start, _data, _fresh in chunks][:3] == [0, 0x2C0, 0x800]
+
+
+def test_a_range_starting_inside_a_hole_continues_at_the_next_readable_address():
+    # Binary Ninja reads nothing at an unreadable start address; the readable bytes behind the hole are scanned.
+    view = HoleyView(bytes(range(256)) * 16, (0x400, 0x800), start=0)
+    chunks = list(iter_chunks(view, [(0x408, 0x1000)], _Budget(1 << 20), chunk_size=0x300, overlap=0x40))
+    assert chunks[0][0] == 0x800
+    assert sum(fresh for _start, _data, fresh in chunks) == 0x800  # every readable byte of the range once
 
 
 def test_a_range_past_the_end_of_the_view_no_longer_fails():

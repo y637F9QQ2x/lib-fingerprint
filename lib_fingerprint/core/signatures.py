@@ -378,7 +378,7 @@ SIGNATURES: tuple[LibSignature, ...] = (
     _sig("libssh", "network",
          versions=(
              _v(r"SSH-2\.0-libssh[_-](\d+\.\d+\.\d+)"),
-             _v(r"(\d+\.\d+\.\d+) \(c\) 2003-20\d\d Aris Adamantiadis", anchor=" (c) 2003-"),
+             _v(r"(?<![\d.])(\d{1,4}\.\d{1,4}\.\d{1,4}) \(c\) 2003-20\d\d Aris Adamantiadis", anchor=" (c) 2003-"),
          ),
          strings=("Aris Adamantiadis, Andreas Schneider and libssh contributors",
                   "The libssh is built without support for proxy commands.", "Socket error: disconnected"),

@@ -169,7 +169,7 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit) as info:
         cli.main(["--version"])
     assert info.value.code == 0
-    assert "1.2.2" in capsys.readouterr().out
+    assert "1.2.3" in capsys.readouterr().out
 
 
 def test_no_wide_and_string_options(tmp_path, capsys):
@@ -295,3 +295,24 @@ def test_output_dir_numbers_names_that_differ_only_in_case(tmp_path, capsys):
     assert status == 0 and out == ""
     # Case-insensitive file systems (macOS, Windows) would otherwise let the second overwrite the first.
     assert sorted(p.name for p in out_dir.iterdir()) == ["Sample.bin.libs.json", "sample-2.bin.libs.json"]
+
+
+def test_a_device_or_fifo_is_refused_before_it_is_read(sample, tmp_path, monkeypatch, capsys):
+    # /dev/zero would be hashed forever and a FIFO without a writer blocks in open().
+    with pytest.raises(ParseError, match="not a regular file"):
+        cli.scan_file(str(tmp_path), SIGNATURES, ScanOptions())
+    real_stat = os.stat
+
+    class Device:
+        st_mode = 0o020666  # a character device
+        st_size = 0
+
+    def fake_stat(path, *args, **kwargs):
+        return Device() if str(path) == str(sample) else real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli.os, "stat", fake_stat)
+    with pytest.raises(ParseError, match="not a regular file"):  # before the scan would read the device
+        cli.scan_file(str(sample), SIGNATURES, ScanOptions(), max_bytes=1 << 20)
+    monkeypatch.undo()
+    status, out, err = run(capsys, "--max-mib", "1", tmp_path)
+    assert status == 1 and out == "" and "not a regular file" in err

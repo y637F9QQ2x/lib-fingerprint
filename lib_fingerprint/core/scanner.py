@@ -139,6 +139,13 @@ MAX_VERSION_TEXTS = 4096
 MAX_VERSION_TEXT = 128
 #: Distinct Rust crates (name, version, source) recorded at most.
 MAX_CRATES = 4096
+#: Distinct Rust toolchain commits recorded at most (a binary normally names one).
+MAX_COMMITS = 64
+#: Start positions a version pattern is tried on per regex call of a merged anchor window, and how
+#: many window start positions are searched between two cancellation polls. A pattern that starts
+#: with an unbounded repeat costs up to (piece + MAX_MATCH_EXTEND) steps per start, so small pieces
+#: keep each call (which holds the GIL) short and let cancellation be polled between them.
+PATTERN_PIECE = 8192
 #: Pre-1.18 Go build info headers kept per scanner (resolving one reads up to about 1 MiB).
 MAX_GO_POINTER_HEADERS = MAX_GO_BLOBS
 #: Decoded Go build info blobs, and separately sentinel-framed module texts, kept per scanner.
@@ -260,22 +267,37 @@ def _find_all(data: bytes, needle: bytes, cap: int) -> list[int]:
     return find_all(data, needle, cap)
 
 
-def _window_matches(regex: re.Pattern[bytes], haystack: bytes, low: int, high: int) -> Iterator[re.Match[bytes]]:
+def _pattern_piece() -> int:
+    """:data:`PATTERN_PIECE`, or the smaller :data:`~.textindex.SCAN_WINDOW` (both read at call time)."""
+    return min(PATTERN_PIECE, SCAN_WINDOW)
+
+
+def _window_matches(
+    regex: re.Pattern[bytes],
+    haystack: bytes,
+    low: int,
+    high: int,
+    should_cancel: Callable[[], bool] | None = None,
+) -> Iterator[re.Match[bytes]]:
     """The non-empty matches of ``regex.finditer(haystack, low, high)``, from calls of bounded size.
 
     Overlapping anchor windows are merged, so dense anchors can make one
     window span a whole region. It is searched in pieces of
-    :data:`~.textindex.SCAN_WINDOW` start positions: each call also sees
+    :func:`_pattern_piece` start positions: each call also sees
     :data:`MAX_MATCH_EXTEND` bytes past its piece (never past ``high``) and
     keeps the matches that start in the piece, and the next piece starts
     where the last of them ended. That is exactly one call over the window
     as long as no match (or failed attempt) needs more than
     :data:`MAX_MATCH_EXTEND` bytes; a longer match is cut at the end of its
-    call.
+    call. Before every piece after the first, ``should_cancel()`` is asked
+    and a true answer ends the iteration.
     """
+    step = _pattern_piece()
     position = low
     while position < high:
-        piece_high = min(high, position + SCAN_WINDOW)
+        if position > low and should_cancel is not None and should_cancel():
+            return
+        piece_high = min(high, position + step)
         end = piece_high + MAX_MATCH_EXTEND
         if end >= high:
             for match in regex.finditer(haystack, position, high):
@@ -324,6 +346,11 @@ def _terminated(buffer: bytes, offset: int, length: int, encoding: str) -> bool:
         return end >= len(buffer) or buffer[end] == 0
     end = offset + 2 * length
     return end >= len(buffer) or buffer[end : end + 2] == b"\x00\x00"
+
+
+def _at_end(buffer: bytes, offset: int, length: int, encoding: str) -> bool:
+    """True when the text at ``offset`` ends the buffer (where :func:`_terminated` assumes a NUL)."""
+    return offset + (length if encoding == "ascii" else 2 * length) >= len(buffer)
 
 
 class _Compiled:
@@ -513,6 +540,8 @@ class Scanner:
         self._crates: dict[tuple[str, str | None, str], list] = {}
         self._rust_symbols: dict[str, list] = {}
         self._commits: dict[str, list] = {}
+        # (signature index, string index, key) of terminated strings seen only at the end of a buffer.
+        self._provisional: set[tuple[int, int, Key]] = set()
         self._esp: dict[Key, EspAppDesc] = {}
         self._limited: set[str] = set()
         self._bytes = 0
@@ -598,9 +627,22 @@ class Scanner:
                         continue
                     offsets = self._positions(index, buffer, needle, encoding, positions)
                     for offset in offsets:
-                        if compiled.terminated[item] and not _terminated(buffer, offset, len(needle), encoding):
-                            continue
-                        store.setdefault(self._key(space, base + offset), encoding)
+                        key = self._key(space, base + offset)
+                        if compiled.terminated[item]:
+                            # The end of a buffer may be the end of a chunk, not of the region: such an
+                            # occurrence is kept provisionally until an overlapping chunk shows what follows.
+                            provisional = (number, item, key)
+                            if _at_end(buffer, offset, len(needle), encoding):
+                                if key not in store:
+                                    self._provisional.add(provisional)
+                            elif not _terminated(buffer, offset, len(needle), encoding):
+                                if provisional in self._provisional:
+                                    self._provisional.discard(provisional)
+                                    store.pop(key, None)
+                                continue
+                            else:
+                                self._provisional.discard(provisional)
+                        store.setdefault(key, encoding)
                         if len(store) >= cap:
                             break
                     if compiled.terminated[item] and not store and len(offsets) >= 4 * cap:
@@ -612,10 +654,12 @@ class Scanner:
                 for item, (pattern, regex, anchor) in enumerate(compiled.patterns):
                     if pattern.encodings and encoding not in pattern.encodings:
                         continue
-                    self._scan_pattern(
+                    if not self._scan_pattern(
                         index, buffer, base, space, encoding, compiled.sig.name, item, regex, pattern, anchor,
-                        state.versions[item],
-                    )
+                        state.versions[item], should_cancel,
+                    ):
+                        self._cancelled = True
+                        return False
             for item, needle in enumerate(compiled.constants):
                 store_set = state.constants[item]
                 for offset in self._positions(index, buffer, needle, "raw", positions):
@@ -668,10 +712,19 @@ class Scanner:
         pattern: VersionPattern,
         anchor: bytes,
         store: dict[Key, tuple[int, str, str, str]],
-    ) -> None:
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Record the version matches of one pattern; ``False`` when ``should_cancel()`` stopped it."""
         cap = self._options.max_version_hits
         if len(store) >= cap:
-            return
+            return True
+        stopped = False
+
+        def poll() -> bool:
+            nonlocal stopped
+            stopped = bool(should_cancel())  # type: ignore[misc]
+            return stopped
+
         limit = self._options.max_anchor_candidates
         view: TextView | None = None
         if encoding == "ascii":
@@ -704,8 +757,19 @@ class Scanner:
                 windows[-1][1] = max(windows[-1][1], high)
             else:
                 windows.append([low, high])
+        # Windows that do not merge are each shorter than a piece, so cancellation is also asked
+        # between windows, once at least a piece of start positions was searched since the last ask.
+        searched = 0
         for low, high in windows:
-            for match in _window_matches(regex, haystack, low, high):
+            if should_cancel is None:
+                found = _window_matches(regex, haystack, low, high)
+            else:
+                if searched >= _pattern_piece():
+                    searched = 0
+                    if poll():
+                        return False
+                found = _window_matches(regex, haystack, low, high, poll)
+            for match in found:
                 start = match.start()
                 if match.end() >= high and high < size:
                     longer = regex.match(haystack, start, min(size, start + MAX_MATCH_EXTEND))
@@ -716,14 +780,20 @@ class Scanner:
                     continue
                 offset = start if view is None else view.to_offset(start)
                 key = self._key(space, base + offset)
-                if key in store:
+                length = (match.end() - start) * (1 if view is None else 2)
+                # A match cut off at the end of a chunk is replaced by the longer one the next
+                # (overlapping) chunk finds at the same offset.
+                if key in store and store[key][0] >= length:
                     continue
                 ctx_low, ctx_high = printable_span(haystack, start, match.end())
                 context = plain_text(haystack[ctx_low:ctx_high].strip(_STRIP), 160)
-                length = (match.end() - start) * (1 if view is None else 2)
                 store[key] = (length, value, context, encoding)
                 if len(store) >= cap:
-                    return
+                    return True
+            if stopped:
+                return False
+            searched += high - low
+        return True
 
     def _extract(
         self,
@@ -742,6 +812,16 @@ class Scanner:
         def cancelled() -> bool:
             return should_cancel is not None and len(buffer) > SCAN_WINDOW and bool(should_cancel())
 
+        # The path extractors also ask between the windows of their searches (crafted text makes them slow);
+        # once the answer is yes, their remaining searches stop without asking again.
+        stopped = False
+
+        def latched() -> bool:
+            nonlocal stopped
+            stopped = stopped or bool(should_cancel())  # type: ignore[misc]
+            return stopped
+
+        poll = latched if should_cancel is not None and len(buffer) > SCAN_WINDOW else None
         text = index.ascii
         options = self._options
         if options.go_buildinfo:
@@ -776,7 +856,9 @@ class Scanner:
         if options.rust_crates:
             if cancelled():
                 return False
-            crates, truncated = find_rust_crates(text.text)
+            crates, truncated = find_rust_crates(text.text, should_cancel=poll)
+            if cancelled():
+                return False
             if truncated:
                 self._limited.add("Rust crate paths: match limit reached")
             for crate in crates:
@@ -791,26 +873,37 @@ class Scanner:
                     self._crates[ident] = [key, crate.length, crate.path_text, seen, crate.revision, crate.count]
                 else:
                     _merge_occurrences(entry, key, crate.length, crate.path_text, seen, crate.count)
-            for commit in find_rustc_commits(text.text):
+            commits = find_rustc_commits(text.text, should_cancel=poll)
+            if cancelled():
+                return False
+            for commit in commits:
                 key = self._key(space, base + text.to_offset(commit.offset))
                 seen = {self._key(space, base + text.to_offset(offset)) for offset in commit.offsets}
                 entry = self._commits.get(commit.commit)
                 if entry is None:
+                    if len(self._commits) >= MAX_COMMITS:
+                        self._limited.add(f"Rust toolchain: only the first {MAX_COMMITS} distinct commits are reported")
+                        continue
                     self._commits[commit.commit] = [key, commit.length, f"/rustc/{commit.commit}/", seen, "", commit.count]
                 else:
                     _merge_occurrences(entry, key, commit.length, entry[2], seen, commit.count)
         if options.source_paths and self._path_names:
             if cancelled():
                 return False
-            paths, truncated = find_source_paths(text.text, self._path_names)
+            paths, truncated = find_source_paths(text.text, self._path_names, should_cancel=poll)
+            if cancelled():
+                return False
             if truncated:
                 self._limited.add("source paths: match limit reached")
             for found_path in paths:
                 key = self._key(space, base + text.to_offset(found_path.offset))
                 for number in self._path_names[found_path.name]:
                     store = self._states[number].paths
-                    if len(store) < options.max_version_hits:
-                        store.setdefault(key, (found_path.length, found_path.version, found_path.text))
+                    old = store.get(key)
+                    if old is None and len(store) >= options.max_version_hits:
+                        continue
+                    if old is None or old[0] < found_path.length:  # a path cut off at a chunk end gets the full one
+                        store[key] = (found_path.length, found_path.version, found_path.text)
         if self._want_esp:
             if cancelled():
                 return False

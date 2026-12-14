@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from .byteio import ByteReader, encode_uvarint, plain_text
 from .errors import ParseError
 from .models import normalize_version
+from . import textindex
 from .textindex import find, finditer
 
 __all__ = [
@@ -83,6 +84,15 @@ MAX_GO_BLOBS = 16
 MAX_MAGIC_CANDIDATES = 1 << 16
 #: Bytes a path regex may look at past the start of a match (longest match plus look-ahead, with room to spare).
 REGEX_REACH = 1024
+#: Start positions a path regex is tried on per call: crafted text (``vendor/x/src/`` repeated) costs
+#: hundreds of steps per byte, so small calls keep each GIL hold short and let cancellation be polled.
+REGEX_WINDOW = 64 << 10
+
+
+def _regex_window() -> int:
+    """:data:`REGEX_WINDOW`, or the smaller :data:`~.textindex.SCAN_WINDOW` (read at call time)."""
+    return min(REGEX_WINDOW, textindex.SCAN_WINDOW)
+
 # Sentinels Go wraps the module information in (cmd/go/internal/modload).
 _MODINFO_START = bytes.fromhex("3077af0c9274080241e1c107e6d618e6")
 _MODINFO_END = bytes.fromhex("f932433186182072008242104116d8f2")
@@ -644,7 +654,13 @@ def _record(seen: dict, key: tuple, match: re.Match[bytes], extra: tuple = ()) -
             entry[4].append(match.start())
 
 
-def find_rust_crates(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) -> tuple[list[RustCrate], bool]:
+def find_rust_crates(
+    data: bytes,
+    base: int = 0,
+    limit: int = MAX_RUST_MATCHES,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[list[RustCrate], bool]:
     """Crates named by Cargo registry, git-checkout and vendor paths in ``data``.
 
     Each ``(name, version, source)`` is reported once, at its first
@@ -653,6 +669,8 @@ def find_rust_crates(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) 
     checkouts report the revision; vendored crates have a version only when
     the directory carries one. Returns ``(crates, truncated)``; ``truncated``
     is true when more than ``limit`` path matches were seen in one kind.
+    When ``should_cancel()`` becomes true the search stops early (the
+    caller asks it again to tell a partial result from a complete one).
     """
     seen: dict[tuple[str, str | None, str], list] = {}
     truncated = False
@@ -664,7 +682,7 @@ def find_rust_crates(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) 
         if find(data, marker) < 0:  # cheap test: these regexes cannot match without their literal part
             continue
         matches = 0
-        for match in finditer(regex, data, REGEX_REACH):
+        for match in finditer(regex, data, REGEX_REACH, _regex_window(), should_cancel):
             matches += 1
             if matches > limit:
                 truncated = True
@@ -698,12 +716,18 @@ def find_rust_crates(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) 
     return crates, truncated
 
 
-def find_rustc_commits(data: bytes, base: int = 0, limit: int = MAX_RUST_MATCHES) -> list[RustCommit]:
-    """Commits of the Rust toolchain named by ``/rustc/<40 hex>/library/`` paths."""
+def find_rustc_commits(
+    data: bytes,
+    base: int = 0,
+    limit: int = MAX_RUST_MATCHES,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[RustCommit]:
+    """Commits of the Rust toolchain named by ``/rustc/<40 hex>/library/`` paths (see :func:`find_rust_crates`)."""
     seen: dict[tuple[str], list] = {}
     if find(data, b"rustc") < 0:
         return []
-    for index, match in enumerate(finditer(_RUSTC_RE, data, REGEX_REACH)):
+    for index, match in enumerate(finditer(_RUSTC_RE, data, REGEX_REACH, _regex_window(), should_cancel)):
         if index >= limit:
             break
         _record(seen, (match.group(1).decode("ascii"),), match)
@@ -763,6 +787,8 @@ def find_source_paths(
     names: Mapping[str, object] | frozenset[str] | set[str],
     base: int = 0,
     limit: int = MAX_PATH_MATCHES,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> tuple[list[PathVersion], bool]:
     """Library versions named by source paths, for the lower-case path ``names`` given.
 
@@ -771,7 +797,8 @@ def find_source_paths(
     Conan ``.conan/data/<pkg>/<version>/``, Nix
     ``/nix/store/<hash>-<name>-<version>/`` and SQLite's
     ``sqlite-autoconf-3XXYYZZ``. Each ``(name, version)`` is reported once,
-    at its first occurrence. Returns ``(paths, truncated)``.
+    at its first occurrence. Returns ``(paths, truncated)``. ``should_cancel``
+    works as in :func:`find_rust_crates`.
     """
     if not names:
         return [], False
@@ -785,7 +812,7 @@ def find_source_paths(
         (_SQLITE_PATH_RE, "sqlite"),
     ):
         matches = 0
-        for match in finditer(regex, data, REGEX_REACH):
+        for match in finditer(regex, data, REGEX_REACH, _regex_window(), should_cancel):
             matches += 1
             if matches > limit:
                 truncated = True

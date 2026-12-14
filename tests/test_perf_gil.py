@@ -54,12 +54,14 @@ def build(kind: str) -> bytes:
         return bytes(SIZE)
     if kind == "paths":
         unit = b"/abc-def-ghi-jkl"
+    elif kind == "digit runs":  # each run is a long \d+ start for the libssh pattern; the windows merge
+        unit = b"1" * 300 + b" (c) 2003-"
     else:  # a version-like anchor every 300 bytes: the anchor windows merge into one
         unit = b"1.0." + bytes(296)
     return unit * (SIZE // len(unit))
 
 
-@pytest.mark.parametrize("kind", ["zeros", "paths", "dense anchors"])
+@pytest.mark.parametrize("kind", ["zeros", "paths", "dense anchors", "digit runs"])
 def test_a_64_mib_scan_never_blocks_other_threads_for_long(kind):
     data = build(kind)
     gap = longest_gap(lambda: Scanner(SIGNATURES).feed(data))
