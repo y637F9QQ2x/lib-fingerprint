@@ -159,7 +159,7 @@ def test_text_files_use_lf_line_endings():
 
 def test_workflows():
     ci = _read_bytes(".github/workflows/ci.yml").decode("utf-8")
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci
     for step in ('python -m pip install pytest "coverage[toml]"', "python -m coverage run -m pytest tests/ -v",
