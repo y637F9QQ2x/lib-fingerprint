@@ -248,7 +248,7 @@ def test_scan_records_identity_settings_and_notes():
     outcome = scan_view(view, SIGNATURES, run_config(), notes=["Setting problem: x"])
     report = outcome.report
     assert report.sha256 == hashlib.sha256(bytes(view.file.raw.data)).hexdigest()
-    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.3")
+    assert (report.file_format, report.arch, report.tool_version) == ("ELF", "x86_64", "1.2.4")
     assert re.fullmatch(r"[0-9a-f]{64}", report.signature_digest)
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", report.created)
     assert dict(report.settings)["data"] == "mapped+unmapped"
@@ -842,3 +842,30 @@ def test_a_report_from_a_newer_version_is_not_called_damaged():
     assert report is None
     assert problem.startswith("the stored report was written by a newer version of Library Fingerprint")
     assert "damaged" not in problem
+
+
+def test_tag_helpers_list_only_tags_of_an_existing_tag_type(monkeypatch):
+    class NoType:
+        def get_tag_type(self, name):
+            return None
+
+        def get_tags(self, auto=None):
+            raise AssertionError("tags must not be listed when the tag type does not exist")
+
+        tags_for_data_by_type = get_tags
+
+    assert count_tags(NoType()) == 0 and remove_tags(NoType()) == 0
+    view = elf_view()
+    tag_report(view, sample_report())
+    other = view.create_tag_type("Other", "x")
+    view.tags.extend((0x400100 + i, bn.Tag(other, "not ours"), False) for i in range(50))
+    listed = []
+    monkeypatch.setattr(view, "get_tags", lambda auto=None: listed.append(auto) or [])
+    assert count_tags(view) == 1 and listed == []  # only the tags of our type are listed
+    monkeypatch.undo()
+    # Without tags_for_data_by_type only user data tags are listed, not the auto tags of other analyses.
+    monkeypatch.setattr(type(view), "tags_for_data_by_type", None)
+    ours = view.get_tag_type(TAG_TYPE_NAME)
+    view.tags.append((0x400040, bn.Tag(ours, "an auto tag"), False))
+    assert count_tags(view) == 1
+    assert remove_tags(view) == 1 and sum(1 for _a, tag, _u in view.tags if tag.type is ours) == 1

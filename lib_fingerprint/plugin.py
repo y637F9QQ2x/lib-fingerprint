@@ -389,26 +389,24 @@ def tag_last_report(bv: object) -> TagResult | None:
 def remove_evidence_tags(bv: object) -> int:
     """Command: delete every Library Fingerprint tag of the view (one undo step).
 
-    It holds the same per-file guard as a scan or tagging run, so it never
+    The tags are listed and removed in a background task (there may be many)
+    that holds the same per-file guard as a scan or tagging run, so it never
     overlaps a background tagging task (whose tags it would partly miss).
+    Returns how many were removed when that task has already finished, else 0.
     """
-    view = _view_key(bv)
-    with _RUNNING_LOCK:
-        if view in _RUNNING:
-            _message(_BUSY)
-            return 0
-        _RUNNING.add(view)
-    try:
+
+    def work(task: ScanTask) -> int:
         removed = remove_tags(bv)
-    finally:
-        _release(view)
-    if removed:
-        message = f"Removed {removed} Library Fingerprint tag(s). Undo restores them."
-    else:
-        message = "There are no Library Fingerprint tags in this view."
-    _log("info", message)
-    _message(message)
-    return removed
+        if removed:
+            message = f"Removed {removed} Library Fingerprint tag(s). Undo restores them."
+        else:
+            message = "There are no Library Fingerprint tags in this view."
+        _log("info", message)
+        _message(message)
+        return removed
+
+    outcome = _finished(_start(bv, "removing evidence tags", work, exclusive=True, cancellable=False))
+    return outcome if isinstance(outcome, int) else 0
 
 
 _EXPORTS = {

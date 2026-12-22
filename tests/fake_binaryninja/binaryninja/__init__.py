@@ -848,7 +848,11 @@ class FakeBinaryView:
         return [tag for address, tag, _user in self.tags if address == addr]
 
     def get_tags(self, auto: bool | None = None) -> list[tuple[int, Tag]]:
-        return [(address, tag) for address, tag, _user in self.tags]
+        # auto=None: every data tag; True: only auto tags; False: only user tags (as the real API).
+        return [(address, tag) for address, tag, user in self.tags if auto is None or user is not auto]
+
+    def tags_for_data_by_type(self, tag_type: TagType) -> list[tuple[int, Tag]]:
+        return [(address, tag) for address, tag, _user in self.tags if tag.type is tag_type]
 
     def remove_user_data_tag(self, addr: int, tag: Tag) -> None:
         self.tags = [entry for entry in self.tags if not (entry[0] == addr and entry[1] is tag)]

@@ -57,7 +57,7 @@ CLASS_METHODS = {
                                       "get_code_refs", "store_metadata", "query_metadata",
                                       "get_address_for_data_offset", "is_valid_offset", "undoable_transaction",
                                       "get_tag_type", "create_tag_type", "add_tag", "get_tags", "get_tags_at",
-                                      "remove_user_data_tag", "show_markdown_report"],
+                                      "tags_for_data_by_type", "remove_user_data_tag", "show_markdown_report"],
     ("function.py", "Function"): ["get_constants_referenced_by"],
 }
 # Properties and attributes the plugin reads (also through getattr), and methods only the real API has.

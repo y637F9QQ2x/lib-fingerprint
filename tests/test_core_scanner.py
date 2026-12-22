@@ -426,8 +426,11 @@ def test_version_hit_cap():
 
 def test_string_hit_cap_and_plural():
     data = b"incorrect header check\x00" * 5 + b"invalid block type"
-    (match,) = scan(data, [zlib_sig()], ScanOptions(max_hits_per_item=2))
-    assert match.evidence[0] == 'string "incorrect header check" at 0x0 (+1 more)'
+    matches, stats = scan_regions([(0, data)], [zlib_sig()], ScanOptions(max_hits_per_item=2))
+    (match,) = matches
+    # Three occurrences were dropped by the cap, so the count is a lower bound and the limit is noted.
+    assert match.evidence[0] == 'string "incorrect header check" at 0x0 (+at least 1 more)'
+    assert "zlib: only the first 2 occurrences of string 1 are recorded" in stats.limited
     assert [hit.offset for hit in match.hits if hit.text == "incorrect header check"] == [0, 23]
 
 

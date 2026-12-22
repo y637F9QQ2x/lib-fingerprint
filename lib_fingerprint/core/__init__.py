@@ -3,4 +3,4 @@
 Run ``python -m lib_fingerprint <file>`` for a command-line scan (:mod:`lib_fingerprint.cli`).
 """
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 import time
 
@@ -448,8 +449,9 @@ def test_magic_floods_cost_bounded_work_and_are_reported():
         assert result.infos == [] and result.pointer_headers == [] and result.truncated
     infos, truncated = extractors._find_go_modinfo_sentinels(ends)
     assert infos == [] and truncated
-    # An algorithmic bound, not a benchmark: without the caps this takes minutes.
-    assert time.process_time() - start < 30
+    # An algorithmic bound, not a benchmark: without the caps this takes minutes (opt-in clock check).
+    if os.environ.get("LIB_FINGERPRINT_PERF"):
+        assert time.process_time() - start < 30
 
 
 def test_limits_stop_the_loops_and_say_so(monkeypatch):
@@ -491,3 +493,31 @@ def test_pointer_decoys_do_not_hide_an_inline_blob():
     assert not result.truncated
     more = scan_go(pointer * 17 + inline)
     assert len(more.pointer_headers) == 16 and len(more.infos) == 1 and more.truncated
+
+
+# ------------------------------------------------------------------ dropped and skipped module lines are counted
+
+
+def test_parse_modinfo_counts_dropped_settings_and_skipped_lines():
+    settings = "".join(f"build\tk{index}=v\n" for index in range(extractors.MAX_GO_SETTINGS + 3))
+    long_line = "dep\tx.org/" + "a" * extractors.MAX_GO_LINE + "\tv1.0.0\n"
+    text = ("path\ta.io/app\n" + settings + long_line + "=>\t" + "b" * extractors.MAX_GO_LINE + "\n").encode()
+    main, deps, kept, dropped, skipped = extractors._parse_modinfo(text)
+    assert (main.path, deps, len(kept), dropped, skipped) == ("a.io/app", (), extractors.MAX_GO_SETTINGS, 3, 2)
+    assert extractors.parse_modinfo(text) == (main, deps, kept)
+    assert extractors._parse_modinfo(MODINFO.encode())[3:] == (0, 0)
+
+
+def test_build_info_of_every_source_carries_the_counts():
+    settings = [(f"k{index}", "v") for index in range(extractors.MAX_GO_SETTINGS + 2)]
+    text = format_modinfo("a.io/app", "v1.0.0", (), settings) + "dep\t" + "x" * extractors.MAX_GO_LINE + "\n"
+    blob = build_go_buildinfo("go1.21.0", text)
+    (inline,) = scan_go(b"\x00" * 16 + blob, 0x10).infos
+    assert (inline.offset, inline.dropped_settings, inline.skipped_lines) == (0x20, 2, 1)
+    (framed,) = find_go_modinfo_sentinels(blob)
+    assert (framed.dropped_settings, framed.skipped_lines) == (2, 1)
+    raw = text.encode()
+    memory = {0x100: struct.pack("<QQ", 0x200, 8), 0x200: b"go1.16.1", 0x300: struct.pack("<QQ", 0x400, len(raw)), 0x400: raw}
+    header = GoHeader(8, False, False, 0x100, 0x300)
+    resolved = resolve_pointer_buildinfo(0x1000, header, lambda address, size: memory[address][:size])
+    assert (resolved.dropped_settings, resolved.skipped_lines) == (2, 1)

@@ -168,6 +168,10 @@ class GoBuildInfo:
     settings: tuple[tuple[str, str], ...]
     modinfo_offset: int | None = None
     source: str = "inline"
+    #: ``build`` lines past :data:`MAX_GO_SETTINGS` that were not kept in ``settings``.
+    dropped_settings: int = 0
+    #: Lines longer than :data:`MAX_GO_LINE` that were skipped (a ``dep`` or ``=>`` among them is lost).
+    skipped_lines: int = 0
 
 
 @dataclass(frozen=True)
@@ -299,6 +303,13 @@ def _strip_modinfo_sentinels(raw: bytes) -> bytes:
 
 def parse_modinfo(raw: bytes) -> tuple[GoModule | None, tuple[GoModule, ...], tuple[tuple[str, str], ...]]:
     """Decode Go module information (``path``/``mod``/``dep``/``=>``/``build`` lines)."""
+    return _parse_modinfo(raw)[:3]
+
+
+def _parse_modinfo(
+    raw: bytes,
+) -> tuple[GoModule | None, tuple[GoModule, ...], tuple[tuple[str, str], ...], int, int]:
+    """:func:`parse_modinfo` plus the counts of dropped ``build`` lines and of skipped overlong lines."""
     if len(raw) > MAX_GO_STRING:
         raise ParseError("module information is too large")
     text = _decode(_strip_modinfo_sentinels(raw), "module information")
@@ -310,8 +321,12 @@ def parse_modinfo(raw: bytes) -> tuple[GoModule | None, tuple[GoModule, ...], tu
     deps: list[GoModule] = []
     settings: list[tuple[str, str]] = []
     last_kind = ""
+    dropped_settings = skipped_lines = 0
     for line in lines:
-        if not line or len(line) > MAX_GO_LINE:
+        if not line:
+            continue
+        if len(line) > MAX_GO_LINE:
+            skipped_lines += 1
             continue
         fields = line.split("\t")
         kind = fields[0]
@@ -343,9 +358,11 @@ def parse_modinfo(raw: bytes) -> tuple[GoModule | None, tuple[GoModule, ...], tu
             if len(settings) < MAX_GO_SETTINGS:
                 key, _sep, value = fields[1].partition("=")
                 settings.append((key, value))
+            else:
+                dropped_settings += 1
     if main is None and path:
         main = GoModule(path, None, "", "main")
-    return main, tuple(deps), tuple(settings)
+    return main, tuple(deps), tuple(settings), dropped_settings, skipped_lines
 
 
 def parse_go_header(data: bytes, offset: int = 0) -> GoHeader:
@@ -381,7 +398,7 @@ def parse_go_buildinfo(data: bytes, offset: int = 0) -> GoBuildInfo:
         raise ParseError(f"module information length {length} exceeds {MAX_GO_STRING}")
     modinfo_offset = reader.pos
     modinfo = reader.read(length)
-    main, deps, settings = parse_modinfo(modinfo)
+    main, deps, settings, dropped, skipped = _parse_modinfo(modinfo)
     return GoBuildInfo(
         offset=offset,
         length=reader.pos - offset,
@@ -391,6 +408,8 @@ def parse_go_buildinfo(data: bytes, offset: int = 0) -> GoBuildInfo:
         deps=deps,
         settings=settings,
         modinfo_offset=modinfo_offset if length else None,
+        dropped_settings=dropped,
+        skipped_lines=skipped,
     )
 
 
@@ -405,6 +424,8 @@ def _shift(info: GoBuildInfo, base: int) -> GoBuildInfo:
         settings=info.settings,
         modinfo_offset=None if info.modinfo_offset is None else base + info.modinfo_offset,
         source=info.source,
+        dropped_settings=info.dropped_settings,
+        skipped_lines=info.skipped_lines,
     )
 
 
@@ -495,7 +516,15 @@ def _find_go_modinfo_sentinels(
     data: bytes, base: int = 0, limit: int = MAX_GO_BLOBS
 ) -> tuple[list[GoBuildInfo], bool]:
     """:func:`find_go_modinfo_sentinels` plus whether a limit stopped the search."""
+    return _scan_go_modinfo_sentinels(data, base, limit)[:2]
+
+
+def _scan_go_modinfo_sentinels(
+    data: bytes, base: int = 0, limit: int = MAX_GO_BLOBS
+) -> tuple[list[GoBuildInfo], bool, list[tuple[int, str]]]:
+    """:func:`_find_go_modinfo_sentinels` plus ``(offset, reason)`` of each framed block that could not be decoded."""
     found: list[GoBuildInfo] = []
+    rejected: list[tuple[int, str]] = []
     examined = 0
     previous_end = 0
     # No start sentinel begins in [previous_end, checked): the searches of earlier end sentinels ruled them out,
@@ -504,7 +533,7 @@ def _find_go_modinfo_sentinels(
     end = find(data, _MODINFO_END, 16)
     while end >= 0:
         if len(found) >= limit or examined >= MAX_MAGIC_CANDIDATES:
-            return found, True
+            return found, True, rejected
         examined += 1
         # The nearest start sentinel that ends before this end sentinel and frames at most MAX_GO_STRING bytes.
         low = max(previous_end, end - MAX_GO_STRING - 16, checked)
@@ -515,9 +544,10 @@ def _find_go_modinfo_sentinels(
             continue
         raw = data[position : end + 16]
         try:
-            main, deps, settings = parse_modinfo(raw)
-        except ParseError:
-            main, deps, settings = None, (), ()
+            main, deps, settings, dropped, skipped = _parse_modinfo(raw)
+        except ParseError as exc:
+            main, deps, settings, dropped, skipped = None, (), (), 0, 0
+            rejected.append((base + position, str(exc)))
         if main is not None or deps:
             found.append(
                 GoBuildInfo(
@@ -530,11 +560,13 @@ def _find_go_modinfo_sentinels(
                     settings=settings,
                     modinfo_offset=base + position,
                     source="modinfo",
+                    dropped_settings=dropped,
+                    skipped_lines=skipped,
                 )
             )
         previous_end = end + 16
         end = find(data, _MODINFO_END, previous_end + 16)
-    return found, False
+    return found, False, rejected
 
 
 def _read_exact(read: Callable[[int, int], object], address: int, size: int, what: str) -> bytes:
@@ -578,7 +610,7 @@ def resolve_pointer_buildinfo(
     _pointer, raw_version = _read_go_string_header(read, header.version_pointer, header, "Go version", MAX_GO_VERSION)
     version_text = _decode(raw_version, "Go version")
     modinfo_pointer, modinfo = _read_go_string_header(read, header.modinfo_pointer, header, "module information")
-    main, deps, settings = parse_modinfo(modinfo)
+    main, deps, settings, dropped, skipped = _parse_modinfo(modinfo)
     return GoBuildInfo(
         offset=offset,
         length=GO_HEADER_SIZE,
@@ -589,6 +621,8 @@ def resolve_pointer_buildinfo(
         settings=settings,
         modinfo_offset=modinfo_pointer if modinfo else None,
         source="pointer",
+        dropped_settings=dropped,
+        skipped_lines=skipped,
     )
 
 
@@ -724,11 +758,24 @@ def find_rustc_commits(
     should_cancel: Callable[[], bool] | None = None,
 ) -> list[RustCommit]:
     """Commits of the Rust toolchain named by ``/rustc/<40 hex>/library/`` paths (see :func:`find_rust_crates`)."""
+    return _find_rustc_commits(data, base, limit, should_cancel=should_cancel)[0]
+
+
+def _find_rustc_commits(
+    data: bytes,
+    base: int = 0,
+    limit: int = MAX_RUST_MATCHES,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[list[RustCommit], bool]:
+    """:func:`find_rustc_commits` plus whether more than ``limit`` path matches were seen."""
     seen: dict[tuple[str], list] = {}
+    truncated = False
     if find(data, b"rustc") < 0:
-        return []
+        return [], False
     for index, match in enumerate(finditer(_RUSTC_RE, data, REGEX_REACH, _regex_window(), should_cancel)):
         if index >= limit:
+            truncated = True
             break
         _record(seen, (match.group(1).decode("ascii"),), match)
     commits = [
@@ -742,7 +789,7 @@ def find_rustc_commits(
         for key, entry in seen.items()
     ]
     commits.sort(key=lambda commit: (commit.offset, commit.commit))
-    return commits
+    return commits, truncated
 
 
 def sqlite_tarball_version(number: str) -> str | None:

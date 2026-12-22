@@ -44,15 +44,17 @@ from .byteio import escape_bytes, plain_text, printable_span
 from .errors import ParseError, SignatureError
 from .extractors import (
     MAX_GO_BLOBS,
+    MAX_GO_LINE,
     MAX_GO_MODULES,
+    MAX_GO_SETTINGS,
     EspAppDesc,
     GoBuildInfo,
     GoHeader,
     GoModule,
     _find_esp_app_descs,
-    _find_go_modinfo_sentinels,
+    _find_rustc_commits,
+    _scan_go_modinfo_sentinels,
     find_rust_crates,
-    find_rustc_commits,
     find_source_paths,
     resolve_pointer_buildinfo,
     scan_go,
@@ -319,8 +321,11 @@ def _quote(raw: bytes) -> str:
     return '"' + escape_bytes(raw, 160) + '"'
 
 
-def _plural(count: int) -> str:
-    return f" (+{count - 1} more)" if count > 1 else ""
+def _plural(count: int, at_least: bool = False) -> str:
+    """`` (+N more)`` for ``count`` occurrences; ``at_least`` when a cap dropped others (the count is a lower bound)."""
+    if count <= 1:
+        return ""
+    return f" (+at least {count - 1} more)" if at_least else f" (+{count - 1} more)"
 
 
 def _clip(text: str, limit: int) -> str:
@@ -333,6 +338,23 @@ def _safe_text(text: str, limit: int) -> str:
 
 
 _ENCODING_NOTE = MappingProxyType({"ascii": "", "utf16le": " (UTF-16LE)", "utf16be": " (UTF-16BE)"})
+
+
+_OTHER_UTF16 = MappingProxyType({"utf16le": "utf16be", "utf16be": "utf16le"})
+
+
+def _utf16_twin(key: Key, encoding: str) -> Key | None:
+    """Where the other UTF-16 byte order reads the same characters as a ``encoding`` hit at ``key``.
+
+    Text of one byte order read from its second byte is valid text of the
+    other order: the UTF-16LE characters at offset ``o`` are the UTF-16BE
+    characters at ``o - 1``. ``None`` for a hit that is not UTF-16.
+    """
+    if encoding == "utf16le":
+        return (key[0], key[1] - 1) if key[1] else None
+    if encoding == "utf16be":
+        return (key[0], key[1] + 1)
+    return None
 
 
 def _hit_encoding(encoding: str) -> str:
@@ -370,7 +392,7 @@ class _Compiled:
 
 
 class _State:
-    __slots__ = ("versions", "strings", "constants", "symbols", "paths", "version_texts")
+    __slots__ = ("versions", "strings", "constants", "symbols", "paths", "version_texts", "capped")
 
     def __init__(self, sig: LibSignature) -> None:
         self.versions: list[dict[Key, tuple[int, str, str, str]]] = [{} for _ in sig.version_patterns]
@@ -380,6 +402,9 @@ class _State:
         self.paths: dict[Key, tuple[int, str, str]] = {}
         #: ``(symbol, shown value)`` read from version symbols, by ``(symbol address, version)``.
         self.version_texts: dict[tuple[Key, str], tuple[str, str]] = {}
+        #: Stores whose cap dropped evidence: ``("string", i)``, ``("constant", i)``, ``("version", i)``,
+        #: ``"paths"``, ``"version_texts"`` or ``"symbols"``.
+        self.capped: set[object] = set()
 
 
 @dataclass
@@ -537,6 +562,12 @@ class Scanner:
         self._go_modinfo: dict[Key, GoBuildInfo] = {}
         self._go_rejected: set[Key] = set()
         self._go_packages: dict[str, list] = {}
+        # Distinct Go modules and Rust crates from symbols dropped by their caps (kept up to the cap again).
+        self._go_packages_dropped: set[str] = set()
+        self._rust_symbols_dropped: set[str] = set()
+        # Sentinel-framed module information that could not be decoded: reason by key (bounded).
+        self._go_modinfo_rejected: dict[Key, str] = {}
+        self._go_modinfo_rejected_more = False
         self._crates: dict[tuple[str, str | None, str], list] = {}
         self._rust_symbols: dict[str, list] = {}
         self._commits: dict[str, list] = {}
@@ -565,14 +596,57 @@ class Scanner:
         rejected = len(self._go_rejected - set(self._go))
         if rejected:
             limited.append(f"{rejected} Go build info header(s) could not be decoded")
+        limited.extend(self._dropped_notes())
+        if len(limited) > MAX_LIMIT_NOTES:
+            hidden = len(limited) - (MAX_LIMIT_NOTES - 1)
+            limited = limited[: MAX_LIMIT_NOTES - 1] + [f"too many limits to list: {hidden} more were reached"]
         return ScanStats(
             bytes_scanned=self._bytes,
             regions=self._regions,
             signatures=len(self._compiled),
-            limited=tuple(limited[:MAX_LIMIT_NOTES]),
+            limited=tuple(limited),
             cancelled=self._cancelled,
             notes=notes[:MAX_NOTES],
         )
+
+    def _dropped_notes(self) -> list[str]:
+        """Limit notes whose counts are only known at the end (dropped modules, crates and Go module lines)."""
+        notes = []
+        rejected = self._go_modinfo_rejected
+        if rejected:
+            count = f"at least {len(rejected)}" if self._go_modinfo_rejected_more else str(len(rejected))
+            first = _clip(rejected[min(rejected)], 120)
+            notes.append(f"{count} sentinel-framed Go module information block(s) could not be decoded ({first})")
+        # The decoded blocks as reported (a module-text copy of decoded build information counts once).
+        infos = [info for _key, info in self._go_infos()]
+        dropped = [info.dropped_settings for info in infos if info.dropped_settings]
+        if dropped:
+            notes.append(
+                f"Go build info: only the first {MAX_GO_SETTINGS} build settings are kept "
+                f"({len(dropped)} block(s), up to {max(dropped)} more in one)"
+            )
+        skipped = [info.skipped_lines for info in infos if info.skipped_lines]
+        if skipped:
+            notes.append(
+                f"Go build info: lines longer than {MAX_GO_LINE} characters were skipped, so their modules are "
+                f"not reported ({len(skipped)} block(s), up to {max(skipped)} line(s) in one)"
+            )
+        if self._go_packages_dropped:
+            notes.append(
+                f"Go packages from symbols: only the first {MAX_GO_PACKAGES} modules are reported "
+                f"(at least {len(self._go_packages_dropped)} more)"
+            )
+        if self._rust_symbols_dropped:
+            notes.append(
+                f"Rust crates from symbols: only the first {MAX_RUST_SYMBOL_CRATES} crates are reported "
+                f"(at least {len(self._rust_symbols_dropped)} more)"
+            )
+        return notes
+
+    def _cap_reached(self, number: int, store: object, what: str) -> None:
+        """Record that a per-signature cap dropped evidence of signature ``number`` (``what`` names the cap)."""
+        self._states[number].capped.add(store)
+        self._limited.add(f"{self._compiled[number].sig.name}: {what}")
 
     def mark_cancelled(self) -> None:
         """Record that the caller stopped the scan early."""
@@ -623,7 +697,7 @@ class Scanner:
             for encoding in compiled.encodings:
                 for item, needle in enumerate(compiled.strings):
                     store = state.strings[item]
-                    if len(store) >= cap:
+                    if len(store) >= cap and ("string", item) in state.capped:
                         continue
                     offsets = self._positions(index, buffer, needle, encoding, positions)
                     for offset in offsets:
@@ -642,9 +716,18 @@ class Scanner:
                                 continue
                             else:
                                 self._provisional.discard(provisional)
-                        store.setdefault(key, encoding)
-                        if len(store) >= cap:
+                        twin = _utf16_twin(key, encoding)
+                        if twin is not None and store.get(twin) == _OTHER_UTF16[encoding]:
+                            # The same characters in both byte orders: keep the reading whose units are 2-aligned.
+                            if key[1] % 2:
+                                continue
+                            del store[twin]
+                        if key not in store and len(store) >= cap:
+                            self._cap_reached(
+                                number, ("string", item), f"only the first {cap} occurrences of string {item + 1} are recorded"
+                            )
                             break
+                        store.setdefault(key, encoding)
                     if compiled.terminated[item] and not store and len(offsets) >= 4 * cap:
                         # Only the first occurrences are checked for a NUL; a terminated one may lie beyond them.
                         self._limited.add(
@@ -656,16 +739,22 @@ class Scanner:
                         continue
                     if not self._scan_pattern(
                         index, buffer, base, space, encoding, compiled.sig.name, item, regex, pattern, anchor,
-                        state.versions[item], should_cancel,
+                        state.versions[item], should_cancel, signature=number,
                     ):
                         self._cancelled = True
                         return False
             for item, needle in enumerate(compiled.constants):
                 store_set = state.constants[item]
                 for offset in self._positions(index, buffer, needle, "raw", positions):
+                    key = self._key(space, base + offset)
+                    if key in store_set:
+                        continue
                     if len(store_set) >= cap:
+                        self._cap_reached(
+                            number, ("constant", item), f"only the first {cap} occurrences of constant {item + 1} are recorded"
+                        )
                         break
-                    store_set.add(self._key(space, base + offset))
+                    store_set.add(key)
             if progress is not None and number % 16 == 15:
                 progress((number + 1) / total)
         if not self._extract(index, buffer, base, space, should_cancel):
@@ -713,10 +802,12 @@ class Scanner:
         anchor: bytes,
         store: dict[Key, tuple[int, str, str, str]],
         should_cancel: Callable[[], bool] | None = None,
+        *,
+        signature: int,
     ) -> bool:
         """Record the version matches of one pattern; ``False`` when ``should_cancel()`` stopped it."""
         cap = self._options.max_version_hits
-        if len(store) >= cap:
+        if len(store) >= cap and ("version", number) in self._states[signature].capped:
             return True
         stopped = False
 
@@ -785,11 +876,20 @@ class Scanner:
                 # (overlapping) chunk finds at the same offset.
                 if key in store and store[key][0] >= length:
                     continue
+                twin = _utf16_twin(key, encoding)
+                if twin is not None and twin in store and store[twin][3] == _OTHER_UTF16[encoding]:
+                    # The same characters in both byte orders: keep the reading whose units are 2-aligned.
+                    if key[1] % 2:
+                        continue
+                    del store[twin]
+                if key not in store and len(store) >= cap:
+                    self._cap_reached(
+                        signature, ("version", number), f"only the first {cap} matches of version pattern {number + 1} are recorded"
+                    )
+                    return True
                 ctx_low, ctx_high = printable_span(haystack, start, match.end())
                 context = plain_text(haystack[ctx_low:ctx_high].strip(_STRIP), 160)
                 store[key] = (length, value, context, encoding)
-                if len(store) >= cap:
-                    return True
             if stopped:
                 return False
             searched += high - low
@@ -844,9 +944,17 @@ class Scanner:
                     break
                 self._go_pointer.setdefault(key, header)
             self._go_rejected.update(self._key(space, offset) for offset in found.rejected)
-            infos, truncated = _find_go_modinfo_sentinels(buffer, base)
+            infos, truncated, failed = _scan_go_modinfo_sentinels(buffer, base)
             if truncated:
                 self._limited.add("Go module information: sentinel limit reached")
+            for offset, reason in failed:
+                key = self._key(space, offset)
+                if key in self._go_modinfo_rejected:
+                    continue
+                if len(self._go_modinfo_rejected) >= MAX_GO_INFOS:
+                    self._go_modinfo_rejected_more = True
+                    break
+                self._go_modinfo_rejected[key] = reason
             for info in infos:
                 key = self._key(space, info.offset)
                 if key not in self._go_modinfo and len(self._go_modinfo) >= MAX_GO_INFOS:
@@ -873,9 +981,11 @@ class Scanner:
                     self._crates[ident] = [key, crate.length, crate.path_text, seen, crate.revision, crate.count]
                 else:
                     _merge_occurrences(entry, key, crate.length, crate.path_text, seen, crate.count)
-            commits = find_rustc_commits(text.text, should_cancel=poll)
+            commits, truncated = _find_rustc_commits(text.text, should_cancel=poll)
             if cancelled():
                 return False
+            if truncated:
+                self._limited.add("Rust toolchain paths: match limit reached")
             for commit in commits:
                 key = self._key(space, base + text.to_offset(commit.offset))
                 seen = {self._key(space, base + text.to_offset(offset)) for offset in commit.offsets}
@@ -901,6 +1011,9 @@ class Scanner:
                     store = self._states[number].paths
                     old = store.get(key)
                     if old is None and len(store) >= options.max_version_hits:
+                        self._cap_reached(
+                            number, "paths", f"only the first {options.max_version_hits} source-path versions are recorded"
+                        )
                         continue
                     if old is None or old[0] < found_path.length:  # a path cut off at a chunk end gets the full one
                         store[key] = (found_path.length, found_path.version, found_path.text)
@@ -945,6 +1058,10 @@ class Scanner:
                         store = self._states[number].symbols
                         if len(store) < MAX_SYMBOLS_PER_SIGNATURE:
                             store.setdefault(key, name)
+                        elif key not in store:
+                            self._cap_reached(
+                                number, "symbols", f"only the first {MAX_SYMBOLS_PER_SIGNATURE} matching symbols are recorded"
+                            )
                 if go_wanted:
                     package = go_package(name)
                     if package is not None:
@@ -953,6 +1070,8 @@ class Scanner:
                         if entry is None:
                             if len(self._go_packages) < MAX_GO_PACKAGES:
                                 self._go_packages[module] = [key, name, 1, {package}]
+                            elif len(self._go_packages_dropped) < MAX_GO_PACKAGES:
+                                self._go_packages_dropped.add(module)
                         else:
                             entry[2] += 1
                             if len(entry[3]) < 64:
@@ -966,6 +1085,8 @@ class Scanner:
                         if entry is None:
                             if len(self._rust_symbols) < MAX_RUST_SYMBOL_CRATES:
                                 self._rust_symbols[crate] = [key, name, 1]
+                            elif len(self._rust_symbols_dropped) < MAX_RUST_SYMBOL_CRATES:
+                                self._rust_symbols_dropped.add(crate)
                         else:
                             entry[2] += 1
                             if key < entry[0]:
@@ -1067,7 +1188,12 @@ class Scanner:
         if version is None:
             return 0
         store = self._states[number].version_texts
-        if (key, version) in store or len(store) >= self._options.max_version_hits:
+        if (key, version) in store:
+            return 0
+        if len(store) >= self._options.max_version_hits:
+            self._cap_reached(
+                number, "version_texts", f"only the first {self._options.max_version_hits} version-symbol texts are recorded"
+            )
             return 0
         store[(key, version)] = (name, text)
         return 1
@@ -1369,10 +1495,23 @@ class Scanner:
         by_version: dict[str, list[tuple[Key, int, str, str, str, str]]] = {}
         for item in version_hits:
             by_version.setdefault(item[2], []).append(item)
+        capped = state.capped
+        capped_patterns = {
+            pattern.identifier
+            for number, pattern in enumerate(sig.version_patterns)
+            if ("version", number) in capped
+        }
+        # Kinds of version evidence whose store a cap cut, so their occurrence counts are lower bounds.
+        capped_kinds = {
+            "version": False in capped_patterns,
+            "release": True in capped_patterns,
+            "path": "paths" in capped,
+            "symbol": "version_texts" in capped,
+        }
         for found_version in versions:
             items = by_version[found_version]
             key, _length, _version, context, kind, encoding = items[0]
-            more = _plural(len(items))
+            more = _plural(len(items), capped_kinds.get(kind, False))
             if kind == "buildinfo":
                 evidence.add("Go build info at ", key, f': "{context}"{more}')
             elif kind == "path":
@@ -1407,7 +1546,9 @@ class Scanner:
             else:
                 label = labels.get(value, "identifier")
                 where = "" if context == value else f' in "{context}"'
-                evidence.add(f'{label} "{value}"{where} at ', key, f"{_ENCODING_NOTE[extra]}{_plural(len(items))}")
+                evidence.add(
+                    f'{label} "{value}"{where} at ', key, f"{_ENCODING_NOTE[extra]}{_plural(len(items), True in capped_patterns)}"
+                )
                 details.append((label, value))
                 hits.extend(self._hit("identifier", k, n, c, e) for k, n, _v, c, _kind, e in items)
         for key, info in headers:
@@ -1418,8 +1559,10 @@ class Scanner:
             # The settings themselves are details (one line each in every report format).
             shown = settings_info.settings[:MAX_GO_SETTINGS_SHOWN]
             more = len(settings_info.settings) - len(shown)
+            # Settings past MAX_GO_SETTINGS were counted but not kept, so the total is still exact.
+            total = len(settings_info.settings) + settings_info.dropped_settings
             evidence.add(
-                f"{len(settings_info.settings)} build setting(s) in the build information"
+                f"{total} build setting(s) in the build information"
                 + (f" ({len(shown)} shown as details)" if more > 0 else " (see details)")
             )
             for name, value in shown:
@@ -1427,11 +1570,12 @@ class Scanner:
         for item, occurrences in strings:
             text = sig.error_strings[item]
             key, encoding = occurrences[0]
-            evidence.add(f"string {_quote(text.encode('ascii'))} at ", key, f"{_ENCODING_NOTE[encoding]}{_plural(len(occurrences))}")
+            more = _plural(len(occurrences), ("string", item) in capped)
+            evidence.add(f"string {_quote(text.encode('ascii'))} at ", key, f"{_ENCODING_NOTE[encoding]}{more}")
             hits.extend(self._hit("string", k, len(text) * (1 if e == "ascii" else 2), text, e) for k, e in occurrences)
         for item, keys in constants:
             label = sig.constant_label(item)
-            evidence.add(f"constant {label} at ", keys[0], _plural(len(keys)))
+            evidence.add(f"constant {label} at ", keys[0], _plural(len(keys), ("constant", item) in capped))
             size = len(sig.constants[item])
             hits.extend(self._hit("constant", key, size, label) for key in keys)
         if symbols:
@@ -1439,7 +1583,7 @@ class Scanner:
             shown_name = _safe_text(name, 120)
             sample = ", ".join(_safe_text(n, 60) for _k, n in symbols[1:4])
             evidence.add(
-                f"{len(symbols)} matching symbol(s), first {shown_name} at ",
+                f"{'at least ' if 'symbols' in capped else ''}{len(symbols)} matching symbol(s), first {shown_name} at ",
                 first_key,
                 f" (also {sample})" if sample else "",
             )
@@ -1551,14 +1695,22 @@ class Scanner:
         notes = []
         for family, group in sorted(groups.items()):
             found_at: dict[bytes, list[Key]] = {}
+            # Tables whose occurrences a cap cut (per signature, or here across signatures).
+            cut: set[bytes] = set()
             for value in group["constants"]:
-                keys = {
-                    key
-                    for compiled, state in zip(self._compiled, self._states)
-                    for index, item in enumerate(compiled.sig.constants)
-                    if item == value
-                    for key in state.constants[index]
-                }
+                keys = set()
+                for compiled, state in zip(self._compiled, self._states):
+                    for index, item in enumerate(compiled.sig.constants):
+                        if item == value:
+                            keys.update(state.constants[index])
+                            if ("constant", index) in state.capped:
+                                cut.add(value)
+                if len(keys) > self._options.max_hits_per_item:
+                    cut.add(value)
+                    self._limited.add(
+                        f"Unattributed {family} implementation: only the first {self._options.max_hits_per_item} "
+                        "occurrences of each table are reported"
+                    )
                 found_at[value] = sorted(keys)[: self._options.max_hits_per_item]
             # Tables in the order they occur, so the entry is the same on every run.
             values = sorted(found_at, key=lambda value: (found_at[value][0], labels[value]))
@@ -1567,7 +1719,7 @@ class Scanner:
             sharing: list[str] = []
             for value in values:
                 occurrences = found_at[value]
-                evidence.add(f"constant {labels[value]} at ", occurrences[0], _plural(len(occurrences)))
+                evidence.add(f"constant {labels[value]} at ", occurrences[0], _plural(len(occurrences), value in cut))
                 hits.extend(self._hit("constant", key, len(value), labels[value]) for key in occurrences)
                 for name in owners[value]:
                     if name not in sharing:

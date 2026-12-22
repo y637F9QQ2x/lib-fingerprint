@@ -628,3 +628,43 @@ def test_nothing_is_carried_over_without_earlier_values():
     assert plugin._carry_over_legacy_settings(bn.Settings()) == 0
     assert bn.Settings.values == {}
     assert not any("carried the value of" in text for _level, text in bn.LOG)
+
+
+def test_remove_tags_command_runs_in_a_background_task(monkeypatch):
+    bv = view()
+    store_report(bv, tagged_report())
+    plugin.tag_last_report(bv)
+    started = []
+    monkeypatch.setattr(plugin.ScanTask, "start", lambda self: started.append(self))  # a real, asynchronous thread
+    assert plugin.remove_evidence_tags(bv) == 0 and len(bv.tags) == 1
+    (task,) = started
+    assert task.title == "removing evidence tags" and task.can_cancel is False
+    # The task holds the per-file guard until it has run, so no scan or tagging run overlaps it.
+    assert plugin._view_key(bv) in plugin._RUNNING
+    task.run()
+    assert task.outcome == 1 and bv.tags == [] and plugin._RUNNING == set()
+    assert messages()[-1] == "Removed 1 Library Fingerprint tag(s). Undo restores them."
+
+
+def test_tag_command_does_not_list_other_tags_before_asking(monkeypatch):
+    bv = view()
+    store_report(bv, tagged_report())
+    calls = []
+
+    def listing(name, real):
+        def spy(*args, **kwargs):
+            calls.append(name)
+            return real(*args, **kwargs)
+
+        return spy
+
+    monkeypatch.setattr(bv, "get_tags", listing("get_tags", bv.get_tags))
+    monkeypatch.setattr(bv, "tags_for_data_by_type", listing("by_type", bv.tags_for_data_by_type))
+    # Without the tag type no tag of ours can exist: nothing is listed and nothing is asked.
+    assert plugin.tag_last_report(bv).added == 1 and calls == [] and bn.ANSWERS["message"] == []
+    other = bv.create_tag_type("Other", "x")
+    bv.tags.extend((0x400020 + i, bn.Tag(other, "tag of another analysis"), False) for i in range(20))
+    bn.ANSWERS["message"].append(bn.MessageBoxButtonResult.CancelButton)
+    assert plugin.tag_last_report(bv) is None
+    assert calls == ["by_type"]  # only the tags of our type are listed, never every tag of the view
+    assert messages()[-1].startswith("This view already has 1 Library Fingerprint tag(s).")

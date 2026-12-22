@@ -902,11 +902,26 @@ def _tag_text(match: LibMatch, kind: str, text: str) -> str:
 
 
 def _our_tags(bv: object) -> list[tuple[int, object]]:
+    """``(address, tag)`` of every ``Library Fingerprint`` tag.
+
+    Without the tag type there is none, so nothing is enumerated. Otherwise
+    only the data tags of that type are listed where the API can
+    (``tags_for_data_by_type``), else only user data tags (the plugin adds
+    no other kind), never every tag of every other type.
+    """
     getter = getattr(bv, "get_tags", None)
-    if not callable(getter):
-        return []
+    by_type = getattr(bv, "tags_for_data_by_type", None)
     try:
-        tags = list(getter())
+        type_getter = getattr(bv, "get_tag_type", None)
+        tag_type = type_getter(TAG_TYPE_NAME) if callable(type_getter) else None
+        if callable(type_getter) and tag_type is None:
+            return []
+        if tag_type is not None and callable(by_type):
+            tags = list(by_type(tag_type))
+        elif callable(getter):
+            tags = list(getter(auto=False))
+        else:
+            return []
     except Exception:  # host API failure: nothing to remove
         return []
     return [(int(address), tag) for address, tag in tags if _tag_type_name(tag) == TAG_TYPE_NAME]

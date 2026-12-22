@@ -344,7 +344,8 @@ def test_symbols_per_signature_are_capped(monkeypatch):
     monkeypatch.setattr(scanner_module, "MAX_SYMBOLS_PER_SIGNATURE", 4)
     scanner = Scanner([symbol_sig()])
     scanner.add_symbols([(i, (f"sqlite3_{i}",)) for i in range(10)])
-    assert scanner.results()[0].evidence[0].startswith("4 matching symbol(s)")
+    assert scanner.results()[0].evidence[0].startswith("at least 4 matching symbol(s)")
+    assert "SQLite: only the first 4 matching symbols are recorded" in scanner.stats.limited
 
 
 def test_go_packages_from_symbols_without_build_info():
@@ -1379,3 +1380,216 @@ def test_cancellation_inside_the_path_extractors_stops_the_feed(monkeypatch):
         assert scanner.feed(data, 0, lambda: calls.append(1) or len(calls) >= stop_at) is False, stop_at
         # A search that stopped early is followed by one more ask that tells it from a finished one.
         assert scanner.stats.cancelled and scanner.stats.regions == 0 and stop_at <= len(calls) <= stop_at + 1
+
+
+# ------------------------------------------------------------------ caps are noted, counts past a cap are lower bounds
+
+
+def test_go_packages_past_the_cap_are_noted(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_GO_PACKAGES", 2)
+    scanner = Scanner([go_sig()])
+    scanner.add_symbols([(i, (f"example.com/m{i}/p.F",)) for i in range(4)])
+    scanner.add_symbols([(9, ("example.com/m3/p.G",))])  # a module already dropped is counted once
+    assert len(scanner.results()) == 2
+    assert "Go packages from symbols: only the first 2 modules are reported (at least 2 more)" in scanner.stats.limited
+    # The dropped names kept for the count are bounded too, so the count stays a lower bound.
+    many = Scanner([go_sig()])
+    many.add_symbols([(i, (f"example.com/m{i}/p.F",)) for i in range(9)])
+    assert "Go packages from symbols: only the first 2 modules are reported (at least 2 more)" in many.stats.limited
+    below = Scanner([go_sig()])
+    below.add_symbols([(i, (f"example.com/m{i}/p.F",)) for i in range(2)])
+    assert below.stats.limited == ()
+
+
+def test_rust_symbol_crates_past_the_cap_are_noted(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_RUST_SYMBOL_CRATES", 1)
+    scanner = Scanner([])
+    scanner.add_symbols([(1, ("_RNvC5alpha1f",)), (2, ("_RNvC5bravo1f",)), (3, ("_RNvC5bravo1g",))])
+    assert [m.lib for m in scanner.results()] == ["alpha"]
+    assert scanner.stats.limited == ("Rust crates from symbols: only the first 1 crates are reported (at least 1 more)",)
+
+
+def test_rustc_commit_match_limit_is_noted(monkeypatch):
+    commit = "/rustc/" + "ab" * 20 + "/library/core/src/lib.rs\x00"
+    data = (commit * 3).encode()
+    assert extractors._find_rustc_commits(data) == (extractors.find_rustc_commits(data), False)
+    commits, truncated = extractors._find_rustc_commits(data, limit=2)
+    assert truncated and commits[0].count == 2
+    monkeypatch.setattr(
+        scanner_module, "_find_rustc_commits", lambda text, **kw: extractors._find_rustc_commits(text, limit=2, **kw)
+    )
+    scanner = Scanner([])
+    scanner.feed(data)
+    assert "Rust toolchain paths: match limit reached" in scanner.stats.limited
+
+
+def test_undecodable_sentinel_module_information_is_noted():
+    bad = extractors._MODINFO_START + b"path\t\xc3\x28\n" + extractors._MODINFO_END
+    infos, truncated, rejected = extractors._scan_go_modinfo_sentinels(b"\x00" * 16 + bad, 0x100)
+    assert (infos, truncated) == ([], False)
+    assert rejected == [(0x110, "module information is not valid UTF-8")]
+    scanner = Scanner([go_sig()])
+    scanner.feed(b"\x00" * 16 + bad, 0x1000)
+    scanner.feed(b"\x00" * 16 + bad, 0x1000)  # the same block again (an overlapping chunk) counts once
+    assert scanner.stats.limited == (
+        "1 sentinel-framed Go module information block(s) could not be decoded (module information is not valid UTF-8)",
+    )
+
+
+def test_undecodable_sentinel_blocks_are_counted_up_to_a_bound(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_GO_INFOS", 2)
+    bad = b"\x00" * 16 + extractors._MODINFO_START + b"path\t\xff\n" + extractors._MODINFO_END
+    scanner = Scanner([go_sig()])
+    scanner.feed(bad * 3)
+    assert scanner.stats.limited[0].startswith("at least 2 sentinel-framed Go module information block(s)")
+
+
+def test_go_build_settings_past_the_cap_are_counted_and_noted():
+    settings = [(f"k{index}", "v") for index in range(extractors.MAX_GO_SETTINGS + 44)]
+    scanner = Scanner([go_sig()])
+    scanner.feed(build_go_buildinfo("go1.21.0", format_modinfo("a.io/app", "v1.0.0", (), settings)))
+    runtime = next(m for m in scanner.results() if m.lib == "Go runtime")
+    total = extractors.MAX_GO_SETTINGS + 44
+    assert runtime.evidence[-1] == (
+        f"{total} build setting(s) in the build information ({scanner_module.MAX_GO_SETTINGS_SHOWN} shown as details)"
+    )
+    assert scanner.stats.limited == (
+        f"Go build info: only the first {extractors.MAX_GO_SETTINGS} build settings are kept "
+        "(1 block(s), up to 44 more in one)",
+    )
+
+
+def test_overlong_go_module_lines_are_noted():
+    long_dep = "dep\tx.org/" + "a" * extractors.MAX_GO_LINE + "\tv1.0.0\th1:"
+    text = format_modinfo("a.io/app", "v1.0.0", [("x.org/ok", "v1.0.0")]) + long_dep + "\n"
+    scanner = Scanner([go_sig()])
+    scanner.feed(build_go_buildinfo("go1.21.0", text))
+    assert {m.lib for m in scanner.results() if m.category == "go-module"} == {"a.io/app", "x.org/ok"}
+    assert scanner.stats.limited == (
+        f"Go build info: lines longer than {extractors.MAX_GO_LINE} characters were skipped, so their modules are "
+        "not reported (1 block(s), up to 1 line(s) in one)",
+    )
+
+
+def test_constant_cap_is_noted_and_count_is_a_lower_bound():
+    sig = LibSignature(name="tablelib", constants=(AES_HEAD,), symbols=("never_seen",), category="crypto")
+    options = ScanOptions(max_hits_per_item=2, constants_alone=True)
+    scanner = Scanner([sig], options)
+    scanner.feed((AES_HEAD + b"\x00" * 8) * 3)
+    (match,) = scanner.results()
+    assert match.evidence[0] == "constant " + sig.constant_label(0) + " at 0x0 (+at least 1 more)"
+    assert scanner.stats.limited == ("tablelib: only the first 2 occurrences of constant 1 are recorded",)
+    exact = Scanner([sig], options)
+    exact.feed((AES_HEAD + b"\x00" * 8) * 2)
+    assert exact.results()[0].evidence[0].endswith(" (+1 more)") and exact.stats.limited == ()
+
+
+def test_shared_constant_cap_is_a_lower_bound_in_the_unattributed_entry():
+    first = LibSignature(name="one", constants=(TABLE_B,), symbols=("never_seen",), category="crypto")
+    second = LibSignature(name="two", constants=(TABLE_B,), symbols=("never_seen_either",), category="crypto")
+    scanner = Scanner([first, second], ScanOptions(max_hits_per_item=2, constants_alone=True))
+    scanner.feed((TABLE_B + b"\x00" * 8) * 3)
+    (match,) = scanner.results()
+    assert match.lib.startswith("Unattributed") and match.evidence[0].endswith("(+at least 1 more)")
+
+
+def test_version_pattern_cap_is_noted():
+    sig = LibSignature(name="barlib", version_patterns=(VersionPattern(r"barlib (\d+\.\d+)", anchor="barlib"),))
+    data = (b"\x00" * 1000).join(b"barlib 1.%d" % index for index in range(4))
+    scanner = Scanner([sig], ScanOptions(max_version_hits=2))
+    scanner.feed(data)
+    assert scanner.results()[0].versions == ("1.0", "1.1")
+    assert scanner.stats.limited == ("barlib: only the first 2 matches of version pattern 1 are recorded",)
+    exact = Scanner([sig], ScanOptions(max_version_hits=4))
+    exact.feed(data)
+    exact.feed(data)  # the same matches again record nothing new and drop nothing
+    assert exact.stats.limited == ()
+
+
+def test_repeated_version_past_the_cap_prints_a_lower_bound():
+    sig = LibSignature(name="barlib", version_patterns=(VersionPattern(r"barlib (\d+\.\d+)", anchor="barlib"),))
+    data = (b"\x00" * 1000).join([b"barlib 1.0"] * 3)
+    (match,) = results_of(sig, data, ScanOptions(max_version_hits=2))
+    assert match.evidence[0].endswith("(+at least 1 more)")
+
+
+def results_of(sig, data, options):
+    scanner = Scanner([sig], options)
+    scanner.feed(data)
+    return scanner.results()
+
+
+def test_source_path_version_cap_is_noted():
+    sig = LibSignature(name="OpenSSL", path_names=("openssl",), category="crypto")
+    data = b"\x00/a/openssl-3.0.8/x.c\x00/b/openssl-3.0.9/y.c\x00"
+    scanner = Scanner([sig], ScanOptions(max_version_hits=1))
+    scanner.feed(data)
+    assert scanner.results()[0].versions == ("3.0.8",)
+    assert scanner.stats.limited == ("OpenSSL: only the first 1 source-path versions are recorded",)
+
+
+def test_version_symbol_text_cap_is_noted():
+    sig = LibSignature(name="zstd", version_symbols=("ZSTD_versionString",))
+    scanner = Scanner([sig], ScanOptions(max_version_hits=1))
+    scanner.add_version_texts([(0x10, "ZSTD_versionString", "1.5.6"), (0x20, "ZSTD_versionString", "1.5.7")])
+    assert scanner.results()[0].versions == ("1.5.6",)
+    assert scanner.stats.limited == ("zstd: only the first 1 version-symbol texts are recorded",)
+
+
+def test_limit_notes_past_the_cap_are_counted():
+    sigs = [
+        LibSignature(name=f"lib{index:02d}", version_patterns=(VersionPattern(r"dup (\d+\.\d+)", anchor="dup"),))
+        for index in range(scanner_module.MAX_LIMIT_NOTES + 6)
+    ]
+    scanner = Scanner(sigs, ScanOptions(max_anchor_candidates=1))
+    scanner.feed(b"dup 1.0 dup 1.1")
+    limited = scanner.stats.limited
+    assert len(limited) == scanner_module.MAX_LIMIT_NOTES
+    assert limited[-1] == "too many limits to list: 7 more were reached"
+
+
+# ------------------------------------------------------------------ UTF-16 text seen in both byte orders
+
+
+def wide_sig(**changes):
+    return strings_sig("widelib", "first problem text", "second problem text", encodings=("utf16le", "utf16be"), **changes)
+
+
+@pytest.mark.parametrize("codec,encoding", [("utf-16-be", "utf16be"), ("utf-16-le", "utf16le")])
+def test_utf16_text_is_reported_once_in_its_own_byte_order(codec, encoding):
+    first, second = "first problem text".encode(codec), "second problem text".encode(codec)
+    data = b"\x00\x00" + first + b"\x00\x00" + second + b"\x00\x00"
+    (match,) = scan(data, [wide_sig()])
+    assert [(hit.offset, hit.encoding) for hit in match.hits] == [(2, encoding), (4 + len(first), encoding)]
+    assert not any("more" in line for line in match.evidence)
+
+
+def test_utf16_reading_with_odd_alignment_is_dropped_across_chunks():
+    text = "first problem text".encode("utf-16-be")
+    data = b"\x00\x00" + text + b"\x00\x00" + "second problem text".encode("utf-16-be") + b"\x00\x00"
+    scanner = Scanner([wide_sig()])
+    scanner.feed(data, 0x100)
+    scanner.feed(data[2:], 0x102)  # an overlapping chunk finds the same text again
+    (match,) = scanner.results()
+    assert [hit.encoding for hit in match.hits] == ["utf16be", "utf16be"]
+    assert match.hits[0].offset == 0x102
+
+
+@pytest.mark.parametrize("codec,encoding", [("utf-16-be", "utf16be"), ("utf-16-le", "utf16le")])
+def test_utf16_version_is_recorded_once_in_its_own_byte_order(codec, encoding):
+    sig = LibSignature(
+        name="widever",
+        version_patterns=(VersionPattern(r"widever (\d+\.\d+)", anchor="widever"),),
+        encodings=("utf16le", "utf16be"),
+    )
+    (match,) = scan(b"\x00\x00" + "widever 2.5".encode(codec) + b"\x00\x00", [sig])
+    assert match.versions == ("2.5",) and [(hit.offset, hit.encoding) for hit in match.hits] == [(2, encoding)]
+
+
+def test_constants_seen_again_in_an_overlapping_chunk_are_not_a_cap():
+    sig = LibSignature(name="tablelib", constants=(AES_HEAD,), symbols=("never_seen",), category="crypto")
+    scanner = Scanner([sig], ScanOptions(max_hits_per_item=2, constants_alone=True))
+    data = (AES_HEAD + b"\x00" * 8) * 2
+    scanner.feed(data)
+    scanner.feed(data)  # the same occurrences again
+    assert scanner.results()[0].evidence[0].endswith(" (+1 more)") and scanner.stats.limited == ()

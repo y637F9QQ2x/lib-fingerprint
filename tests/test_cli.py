@@ -169,7 +169,7 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit) as info:
         cli.main(["--version"])
     assert info.value.code == 0
-    assert "1.2.3" in capsys.readouterr().out
+    assert "1.2.4" in capsys.readouterr().out
 
 
 def test_no_wide_and_string_options(tmp_path, capsys):
