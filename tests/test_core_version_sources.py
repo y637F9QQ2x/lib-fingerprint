@@ -35,7 +35,7 @@ def sig(name):
 
 
 def test_utf16_version_resource_is_not_taken_as_the_sqlite_version():
-    # Reproduction of the review: two SQLite strings and a UTF-16 ProductVersion block.
+    # Two SQLite strings next to a UTF-16 ProductVersion block: the version resource is not the SQLite version.
     matches = scan(SQLITE_STRINGS + VERSIONINFO_3146, [sig("SQLite")])
     (sqlite,) = matches
     assert sqlite.version is None and sqlite.versions == ()

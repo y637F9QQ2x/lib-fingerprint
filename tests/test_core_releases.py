@@ -82,7 +82,7 @@ def test_release_checkins_give_the_release(source_id, version):
 
 
 def test_another_checkin_of_a_release_day_is_not_the_release():
-    # The issue: a trunk or branch build compiled on 2025-07-30 is not necessarily SQLite 3.50.4.
+    # A trunk or branch build compiled on 2025-07-30 is not necessarily SQLite 3.50.4.
     other = "2025-07-30 21:10:00 " + "ab" * 32
     assert sqlite_release(other) is None and derive_version("sqlite-source-id", other) is None
     assert sqlite_release("2025-07-30 19:33:53 4d8adfb30f" + "0" * 54) is None  # one digit off
@@ -182,7 +182,7 @@ def test_zlibng_series_table_is_sorted():
 
 
 def test_an_application_version_is_never_the_sqlite_version():
-    # Issue: a program at version 3.14.6 (a real 2016 SQLite release) with a 2025 SQLite inside.
+    # A program at version 3.14.6 (also a 2016 SQLite release number) with a 2025 SQLite inside.
     assert not sqlite_consistent("3.14.6", SID_3504)
     assert not sqlite_consistent("2.8.17", SID_3504)  # not SQLite 3
     assert not sqlite_consistent("3.50", SID_3504)  # an exact release needs the exact string
