@@ -162,10 +162,10 @@ symbol evidence in a raw-file report says `at address 0x...`. In Binary Ninja
 every evidence address is a link, and a file offset links to the address it
 is mapped to, if any.
 
-Notes in the header list what was left out of the report and why: candidates
+Notes in the header say what was left out of the report and why (candidates
 below the minimum confidence, signatures with too little evidence, libraries
-explained by a superset, scan limits, setting problems and whether a custom
-signature file was used.
+explained by a superset, scan limits), and list setting problems and whether
+a custom signature file was used.
 
 `Tag evidence` tags every library and Rust crate evidence location (at most
 1000 tags per run). Go module entries all point at the build information,
@@ -226,7 +226,7 @@ box say why):
   symbols, symbol prefixes, path names, version symbols or an extractor.
 - `version_patterns`: a list of objects with these keys:
   - `regex`: at most 512 characters in a checked subset. Backreferences,
-    inline flags and nested unbounded repeats are refused, and at most one
+    inline flags and nested unbounded repeats are rejected, and at most one
     ambiguous repeat or alternation (such as `\d*\d` or `(?:a|ab)`) is
     allowed, so matching is at most quadratic in the window.
   - `group` (default 1) or `template` (`"{1}.{2}.{3}"`): the capture group

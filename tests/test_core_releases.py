@@ -182,7 +182,7 @@ def test_zlibng_series_table_is_sorted():
 
 
 def test_an_application_version_is_never_the_sqlite_version():
-    # A program at version 3.14.6 (also a 2016 SQLite release number) with a 2025 SQLite inside.
+    # A program at version 3.14.6, which looks like a SQLite 3 version, with a 2025 SQLite inside.
     assert not sqlite_consistent("3.14.6", SID_3504)
     assert not sqlite_consistent("2.8.17", SID_3504)  # not SQLite 3
     assert not sqlite_consistent("3.50", SID_3504)  # an exact release needs the exact string
