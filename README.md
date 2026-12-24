@@ -13,14 +13,10 @@ the binary, and exports the result as a report or an SBOM.
 - Evidence of several kinds, combined into one confidence per library:
   - version banners (`OpenSSL 3.0.13 30 Jan 2024`, zlib's copyright line) and
     build identifiers. SQLite's source id (`2025-07-30 19:33:53 4d8adfb3...`)
-    gives the release through a table of SQLite release check-ins (date and
-    hash, 3.6.18 to 3.54.1), so a trunk or branch build compiled on a release
-    day is not taken for that release and releases of the same day are told
-    apart; a bare `3.x.y` string is only used when it agrees with the source
-    id of the same build, so an application's own version (or its Windows
-    version resource) is never taken for SQLite's. zlib-ng in zlib-compatible
-    mode is reported with its own release (`2.2.4`), not with the zlib API
-    version it implements (`1.3.1.zlib-ng`, shown as a detail);
+    is looked up in a table of SQLite release check-ins (date and hash, 3.6.18
+    to 3.54.1) to find the release. zlib-ng in zlib-compatible mode is
+    reported with its own release (`2.2.4`); the zlib API version it
+    implements (`1.3.1.zlib-ng`) is shown as a detail;
   - the strings that version functions such as `ZSTD_versionString`,
     `LZ4_versionString`, `ares_version`, `nghttp2_version`,
     `hb_version_string`, `sqlite3_libversion` or libxml2's
@@ -32,7 +28,7 @@ the binary, and exports the result as a report or an SBOM.
     Short, generic messages only count when they are a whole C string;
   - symbol names Binary Ninja knows (symbol tables, exports, PDB/DWARF,
     signature-library matches), such as `sqlite3_prepare_v2` or
-    `inflateInit2_`. Imported symbols are ignored: they mean dynamic linking;
+    `inflateInit2_`. Imported symbols are ignored;
   - versions named by build paths: `/build/zlib-1.2.13/inflate.c`,
     `sqlite-autoconf-3420000`, vcpkg `buildtrees`, Conan and Nix store paths
     (directories of Cargo, Go, npm and Python packages are not mistaken for
@@ -42,24 +38,23 @@ the binary, and exports the result as a report or an SBOM.
     implementations only add confidence; they report a library on their own
     only with "Report constant-only matches", and then a table that several
     libraries share is reported once as an *unattributed implementation*.
-- Forks and supersets are told apart: LuaJIT is not also reported as Lua,
-  libjpeg-turbo not also as libjpeg, zlib-ng not as zlib, LibreSSL, BoringSSL
-  and AWS-LC not also as OpenSSL (unless the other library shows a version of
-  its own).
-- Ports are told apart from C libraries: the Go module `gopkg.in/yaml.v3`
-  (and `go.yaml.in/yaml/v3`, `sigs.k8s.io/yaml`, the Rust crate
-  `unsafe-libyaml`...) reuses LibYAML's messages, so LibYAML is not reported
-  when such a module or crate is in the binary; in any other Go or Rust binary
-  a C library known only from such strings gets half the confidence and a note.
-  Its own symbols or version keep it.
-- Go: toolchain version, build settings (GOOS, `-ldflags`, `vcs.revision`...)
-  and module dependencies with versions, replacements and checksums, for Go
-  1.18+ (inline build information) and older releases (pointer format,
-  resolved through the mapped view; the module list is also found without
-  it). Modules are attributed to the build information (not to the second
-  copy of the module text Go keeps), and every build setting is listed once.
-  Development toolchains are reported as `1.23-devel+<commit>`. Without build
-  information, module paths are derived from function names.
+- A fork or superset hides the library it contains: LuaJIT hides Lua,
+  libjpeg-turbo hides libjpeg, zlib-ng hides zlib, and LibreSSL, BoringSSL and
+  AWS-LC hide OpenSSL. The contained library is still reported when it shows
+  a version of its own.
+- Ports are told apart from C libraries. The Go module `gopkg.in/yaml.v3`
+  reuses LibYAML's messages, as do `go.yaml.in/yaml/v3`, `sigs.k8s.io/yaml`,
+  the Rust crate `unsafe-libyaml` and other ports, so LibYAML is not reported
+  when such a module or crate is in the binary. In any other Go or Rust binary
+  a C library known only from such strings gets half the confidence and a
+  note. A library with symbols or a version of its own is exempt from both.
+- Go: toolchain version, build settings (such as GOOS, `-ldflags` and
+  `vcs.revision`) and module dependencies with versions, replacements and
+  checksums, for Go 1.18+ (inline build information) and older releases
+  (pointer format, resolved through the mapped view; the module list is also
+  found without it). Development toolchains are reported as
+  `1.23-devel+<commit>`. Without build information, module paths are derived
+  from function names.
 - Rust: crates and versions from Cargo registry paths (including SemVer build
   metadata such as `wasi-0.11.0+wasi-snapshot-preview1`), git checkouts
   (reported as `crate@<revision>`) and vendored crates, crates named by
@@ -98,11 +93,10 @@ The commands are in the `Plugins > Library Fingerprint` menu:
 | `Plugins > Library Fingerprint > Export last report > CycloneDX SBOM...` / `SPDX SBOM...` | Save the detected components of the chosen report as an SBOM |
 | `Plugins > Library Fingerprint > Export built-in signatures...` | Save the built-in signatures as a starting point for custom signatures |
 
-Commands that need a report are disabled until a scan has stored one (the
-check reads a small entry stored next to the report, never the report
-itself). Scans, and the loading, tagging and exporting of a stored report,
-run in the background. Only one scan or tagging run works on a file at a
-time; cancel a running scan in the status bar.
+Commands that need a report are disabled until a scan has stored one. Scans,
+and the loading, tagging and exporting of a stored report, run in the
+background. Only one scan or tagging run works on a file at a time; cancel a
+running scan in the status bar.
 
 ### Settings
 
@@ -117,8 +111,8 @@ themselves:
 | Strings needed without a version | `lib_fingerprint.minStringHits` | 2 | Distinct strings needed when no version string was found |
 | Symbols needed without a version | `lib_fingerprint.minSymbolHits` | 3 | Distinct matching symbols needed to report a library by its symbols alone |
 | Report constant-only matches | `lib_fingerprint.constantsAlone` | off | Also report libraries seen only through lookup tables |
-| Data to scan | `lib_fingerprint.scanSource` | `mapped+unmapped` | `mapped+unmapped`: segments by address, then unmapped file data (ELF `.comment`, PE overlays...) by file offset; `mapped`: segments only; `raw`: the file as stored on disk (file offsets) |
-| Maximum data to scan (MiB) | `lib_fingerprint.maxScanMegabytes` | 512 | Scanning stops there; the report says so. Zero-filled `.bss` does not count |
+| Data to scan | `lib_fingerprint.scanSource` | `mapped+unmapped` | `mapped+unmapped`: segments by address, then unmapped file data (such as ELF `.comment` or PE overlays) by file offset; `mapped`: segments only; `raw`: the file as stored on disk (file offsets) |
+| Maximum data to scan (MiB) | `lib_fingerprint.maxScanMegabytes` | 512 | Scanning stops at this size. Zero-filled `.bss` does not count |
 | Search UTF-16 text | `lib_fingerprint.wideStrings` | on | Also search wide (UTF-16LE) strings and banners |
 | Use symbol names | `lib_fingerprint.useSymbols` | on | Use symbols as evidence; derive Go packages and Rust crates from names |
 | Read versions from source paths | `lib_fingerprint.sourcePaths` | on | Versions from build paths |
@@ -131,40 +125,51 @@ themselves:
 
 ## Reading the report
 
-- **Confidence** (0-1) combines the evidence like independent probabilities:
-  a version banner, a build identifier or a source-path version counts 0.6,
-  each distinct string 0.2, each matching symbol 0.2 and each lookup table
-  0.1. Go modules from build information get a fixed 0.95, crates from Cargo
-  source paths 0.90, and Go packages or Rust crates derived only from symbol
-  names 0.70; these fixed values express how direct the source is, they are
-  not measured.
-- A **weak version** is version-like text (such as `8.45 2021-06-15` for
-  PCRE) that only gives the version of a library detected by other evidence.
-  For SQLite and zlib-ng it must also agree with the build identifier found;
-  for Tcl it is the bare patch level (`8.6.15`) stored next to the
-  `tcl_patchLevel` variable name.
-- **Unknown version**: some libraries compile no version text or number at
-  all (giflib, FreeType, Snappy, libdeflate, RE2, Crypto++, {fmt}, JSON
-  libraries...), and others only a bare string or number that a version
-  function returns (Zstandard, LZ4, Brotli, libwebp, c-ares, nghttp2,
-  HarfBuzz, libxml2...); without that function's symbol (a stripped static
-  build) such a value cannot be told apart from any other, so the version is
-  left unknown rather than guessed.
-- Text from the binary (build settings, paths, banners) is shown as stored;
-  only control characters (including bidirectional and zero-width
-  formatting characters) are replaced by `?`.
-- **Offsets**: the header says whether offsets are virtual addresses or file
-  offsets. Evidence from file data that no segment maps says
-  `at file offset 0x...`; symbol evidence in a raw-file report says
-  `at address 0x...`. In Binary Ninja every evidence address is a link; a file
-  offset links to the address it is mapped to, if any.
-- **Notes** in the header tell you what was not reported and why: candidates
-  below the minimum confidence, signatures with too little evidence, libraries
-  explained by a superset, scan limits, setting problems and whether a custom
-  signature file was used.
-- **Tags**: `Tag evidence` tags every library and Rust crate evidence location
-  (at most 1000 tags per run). Go module entries are not tagged one by one:
-  they all point at the build information, which the Go runtime entry tags.
+Each library gets a confidence from 0 to 1 that combines its evidence like
+independent probabilities: a version banner, a build identifier or a
+source-path version counts 0.6, each distinct string 0.2, each matching symbol
+0.2 and each lookup table 0.1. Go modules from build information get a fixed
+0.95, crates from Cargo source paths 0.90, and Go packages or Rust crates
+derived only from symbol names 0.70. These fixed values reflect how direct the
+source is; they are not measured.
+
+A weak version is version-like text (such as `8.45 2021-06-15` for PCRE) that
+only gives the version of a library detected by other evidence. For Tcl it is
+the bare patch level (`8.6.15`) stored next to the `tcl_patchLevel` variable
+name. For SQLite and zlib-ng a weak version must also agree with the build
+identifier found. For SQLite this means a bare `3.x.y` string counts only when
+it agrees with the source id of the same build, which keeps an application's
+own version (or its Windows version resource) out of the SQLite entry. The
+source id has to match a release check-in by date and hash, so a trunk or
+branch build compiled on a release day is not taken for that release, and two
+releases of the same day are told apart.
+
+Some libraries compile in no version text or number at all (such as giflib,
+FreeType, Snappy, libdeflate, RE2, Crypto++, {fmt} and JSON libraries).
+Others compile in only a bare string or number that a version function
+returns (such as Zstandard, LZ4, Brotli, libwebp, c-ares, nghttp2, HarfBuzz
+and libxml2). Without that function's symbol, as in a stripped static build,
+such a value looks like any other number or string, so the report leaves the
+version unknown.
+
+Text from the binary (build settings, paths, banners) is shown as stored;
+only control characters (including bidirectional and zero-width formatting
+characters) are replaced by `?`.
+
+The report header says whether offsets are virtual addresses or file offsets.
+Evidence from file data that no segment maps says `at file offset 0x...`;
+symbol evidence in a raw-file report says `at address 0x...`. In Binary Ninja
+every evidence address is a link, and a file offset links to the address it
+is mapped to, if any.
+
+Notes in the header list what was left out of the report and why: candidates
+below the minimum confidence, signatures with too little evidence, libraries
+explained by a superset, scan limits, setting problems and whether a custom
+signature file was used.
+
+`Tag evidence` tags every library and Rust crate evidence location (at most
+1000 tags per run). Go module entries all point at the build information,
+which the Go runtime entry already tags, so they get no tags of their own.
 
 ## Custom signatures
 
@@ -219,18 +224,21 @@ box say why):
   `system`, `other`. `confidence_weight`: in (0, 1], scales the confidence.
 - Every signature needs a non-weak version pattern, two error strings,
   symbols, symbol prefixes, path names, version symbols or an extractor.
-- `version_patterns`: `regex` (a checked subset: no backreferences, inline
-  flags or nested unbounded repeats, and at most one ambiguous repeat or
-  alternation, such as `\d*\d` or `(?:a|ab)`, so matching is at most
-  quadratic in the window; at most 512 characters), `group`
-  (default 1) or `template` (`"{1}.{2}.{3}"`), `anchor` (literal text of the
-  regex, 2-64 characters; by default the regex's literal prefix), `weak`
-  (only supplies a version), `identifier` (strong evidence reported as a
-  detail, not as the version) with an optional `label` (its name in the
-  report), `near` with `distance` (1-4096: evaluate the regex only within
-  that many bytes of the literal text `near`, which the match need not
-  contain) and `encodings` (restrict the pattern to some of the signature's
-  encodings).
+- `version_patterns`: a list of objects with these keys:
+  - `regex`: at most 512 characters in a checked subset. Backreferences,
+    inline flags and nested unbounded repeats are refused, and at most one
+    ambiguous repeat or alternation (such as `\d*\d` or `(?:a|ab)`) is
+    allowed, so matching is at most quadratic in the window.
+  - `group` (default 1) or `template` (`"{1}.{2}.{3}"`): the capture group
+    that holds the version, or a template that joins several groups.
+  - `anchor`: literal text of the regex, 2-64 characters; by default the
+    regex's literal prefix.
+  - `weak`: the pattern only supplies a version.
+  - `identifier`: strong evidence reported as a detail, not as the version,
+    with an optional `label` (its name in the report).
+  - `near` with `distance` (1-4096): evaluate the regex only within that many
+    bytes of the literal text `near`, which the match need not contain.
+  - `encodings`: restrict the pattern to some of the signature's encodings.
 - `error_strings`: 6-512 printable ASCII characters (tab and newlines allowed)
   with at least 4 visible ones, none contained in another; an object form adds
   `terminated` (must be followed by a NUL) and `weight` (0-4, counts like that
@@ -269,8 +277,8 @@ for match in outcome.report.matches:
 ```
 
 `scan_range(bv, start, length, ...)` scans an address range the same way.
-The command-line scanner needs no Binary Ninja and scans files on disk (file
-offsets; symbols and pre-1.18 Go pointers need Binary Ninja):
+The command-line scanner runs without Binary Ninja on files as stored on disk
+and reports file offsets (Limitations lists the evidence it cannot read):
 
 ```
 python -m lib_fingerprint FILE... [-f text|markdown|json|cyclonedx|spdx] [-o OUT | --output-dir DIR]
