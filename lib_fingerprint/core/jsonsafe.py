@@ -85,7 +85,7 @@ def loads(text: str | bytes | bytearray, *, max_bytes: int, max_depth: int = MAX
         raise ParseError(f"JSON document must be str or bytes, not {type(text).__name__}")
     if len(text) > max_bytes:
         raise ParseError(f"JSON document is larger than {max_bytes} characters")
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         text = text[1:]
     _check_depth(text, max_depth)
     try:

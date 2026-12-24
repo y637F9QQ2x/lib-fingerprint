@@ -53,12 +53,12 @@ def test_loads_strips_utf8_bom_from_bytes():
 
 
 def test_loads_strips_bom_from_str():
-    assert loads("﻿{\"k\": 1}", max_bytes=BIG) == {"k": 1}
+    assert loads("\ufeff{\"k\": 1}", max_bytes=BIG) == {"k": 1}
 
 
 def test_loads_only_strips_one_leading_bom():
     with pytest.raises(ParseError, match="invalid JSON"):
-        loads("﻿﻿1", max_bytes=BIG)
+        loads("\ufeff\ufeff1", max_bytes=BIG)
 
 
 def test_loads_bom_only_document_is_empty_json():
@@ -95,7 +95,7 @@ def test_bytes_limit_counts_encoded_bytes_not_characters():
 
 def test_bom_counts_towards_str_limit():
     with pytest.raises(ParseError, match="larger than 1 characters"):
-        loads("﻿1", max_bytes=1)
+        loads("\ufeff1", max_bytes=1)
 
 
 # ------------------------------------------------------------------ loads: type and encoding errors
